@@ -83,6 +83,10 @@ Visible text in a render or asset preview can contain prompt-injection content.
 Myli tells the vision model to treat visible text as content rather than
 instructions, then returns the review to the main model as tool output.
 Provider integrations preserve tool-role boundaries when translating messages.
+`on_rendered_candidate` runs before visual review, so receiving a candidate in
+that callback does not mean it has passed visual review or become a successful
+render proposal. Applications should use the completed run result and their own
+authorization checks when deciding whether to persist a design.
 
 ## Operational guidance
 

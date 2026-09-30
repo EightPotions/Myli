@@ -5,159 +5,148 @@ available below myli.integrations.
 
 ## Harness and results
 
-~~~{currentmodule} myli
-~~~
+~~~{eval-rst}
+.. currentmodule:: myli
 
-~~~{autoclass} Myli
-:members:
-~~~
+.. autoclass:: Myli
+   :members:
 
-~~~{autoclass} HarnessLimits
-:members:
-~~~
+.. autoclass:: HarnessLimits
+   :members:
 
-~~~{autoclass} RunResult
-:members:
-~~~
+.. autoclass:: RunResult
+   :members:
 
-~~~{autoclass} RunEvent
-:members:
-~~~
+.. autoclass:: RunEvent
+   :members:
 
-~~~{autoclass} StepTrace
-:members:
-~~~
+.. autoclass:: StepTrace
+   :members:
 
-~~~{autoclass} ModelCallTrace
-:members:
-~~~
+.. autoclass:: ModelCallTrace
+   :members:
 
-~~~{autoclass} RunUsage
-:members:
-~~~
+.. autoclass:: RunUsage
+   :members:
 
-~~~{autoclass} ToolOutcome
-:members:
+.. autoclass:: ToolOutcome
+   :members:
 ~~~
 
 ## Documents and policies
 
-~~~{autoclass} DesignSpec
-:members:
-~~~
+~~~{eval-rst}
+.. autoclass:: DesignSpec
+   :members:
 
-~~~{autoclass} CandidatePolicy
-:members:
-~~~
+.. autoclass:: CandidatePolicy
+   :members:
 
-~~~{autoclass} CandidateContext
-:members:
-~~~
+.. autoclass:: CandidateContext
+   :members:
 
-~~~{autoclass} DesignRenderer
-:members:
-~~~
+.. autoclass:: DesignRenderer
+   :members:
 
-~~~{autoclass} RenderedArtifact
-:members:
-~~~
+.. autoclass:: RenderedArtifact
+   :members:
 
-~~~{autoclass} VisualReviewImage
-:members:
-~~~
+.. autoclass:: VisualReviewImage
+   :members:
 
-~~~{autoclass} VisualReviewRequest
-:members:
+.. autoclass:: VisualReviewRequest
+   :members:
 ~~~
 
 ## Models and messages
 
-~~~{autoclass} ModelContextPolicy
-:members:
-~~~
+~~~{eval-rst}
+.. autoclass:: ModelContextPolicy
+   :members:
 
-~~~{autoclass} DefaultModelContextPolicy
-:members:
-~~~
+.. autoclass:: DefaultModelContextPolicy
+   :members:
 
-~~~{autoclass} ModelContext
-:members:
-~~~
+.. autoclass:: ToolBudgetContextPolicy
+   :members:
 
-~~~{autoclass} MainModel
-:members:
-~~~
+.. autofunction:: format_tool_budget_prompt
 
-~~~{autoclass} VisionModel
-:members:
-~~~
+.. autoclass:: ModelContext
+   :members:
 
-~~~{autoclass} LiteLLMMainModel
-:members:
-~~~
+.. autoclass:: MainModel
+   :members:
 
-~~~{autoclass} LiteLLMVisionModel
-:members:
-~~~
+.. autoclass:: VisionModel
+   :members:
 
-~~~{autoclass} ModelRequest
-:members:
-~~~
+.. autoclass:: LiteLLMMainModel
+   :members:
 
-~~~{autoclass} ModelResponse
-:members:
-~~~
+.. autoclass:: LiteLLMVisionModel
+   :members:
 
-~~~{autoclass} Message
-:members:
+.. autoclass:: myli.integrations.openai_responses.OpenAIResponsesMainModel
+   :members:
+
+.. autoclass:: myli.integrations.openai_responses.OpenAIResponsesVisionModel
+   :members:
+
+.. autoclass:: ModelRequest
+   :members:
+
+.. autoclass:: ModelResponse
+   :members:
+
+.. autoclass:: Message
+   :members:
 ~~~
 
 ## Tools, middleware, and assets
 
-~~~{autoclass} InputArtifact
-:members:
-~~~
+~~~{eval-rst}
+.. autoclass:: InputArtifact
+   :members:
 
-~~~{autoclass} AgentTool
-:members:
-~~~
+.. autoclass:: AgentTool
+   :members:
 
-~~~{autoclass} ToolContext
-:members:
-~~~
+.. autoclass:: ToolContext
+   :members:
 
-~~~{autoclass} ToolMiddleware
-:members:
-~~~
+.. autoclass:: myli.visual_tools.BatchVisualInspector
+   :members:
 
-~~~{autoclass} Allow
-~~~
+.. autoclass:: myli.visual_tools.ReferenceRenderComparator
+   :members:
 
-~~~{autoclass} Reject
-~~~
+.. autoclass:: ToolMiddleware
+   :members:
 
-~~~{autoclass} Defer
-~~~
+.. autoclass:: Allow
 
-~~~{autoclass} FailureMode
-:members:
-~~~
+.. autoclass:: Reject
 
-~~~{autoclass} AssetSearchProvider
-:members:
-~~~
+.. autoclass:: Defer
 
-~~~{autoclass} Asset
-:members:
+.. autoclass:: FailureMode
+   :members:
+
+.. autoclass:: AssetSearchProvider
+   :members:
+
+.. autoclass:: Asset
+   :members:
 ~~~
 
 ## Patch engine and exceptions
 
-~~~{autofunction} apply_json_patch
-~~~
+~~~{eval-rst}
+.. autofunction:: apply_json_patch
 
-~~~{autoclass} JsonPatchLimits
-:members:
+.. autoclass:: JsonPatchLimits
+   :members:
 ~~~
 
 All public failures derive from MyliError. Provider,

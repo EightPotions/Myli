@@ -409,6 +409,11 @@ class ResultMixin:
             rendered_artifacts={
                 reference: proposal.artifact for reference, proposal in state.render_proposals.items()
             },
+            rendered_page_artifacts={
+                reference: dict(zip(proposal.page_numbers, proposal.artifacts, strict=True))
+                for reference, proposal in state.render_proposals.items()
+                if proposal.page_numbers
+            },
             request=state.request,
             _input_artifact_resolver=lambda artifact_id: self._load_input_artifact(
                 state,

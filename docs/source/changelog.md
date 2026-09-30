@@ -5,6 +5,25 @@ the public contracts evolve.
 
 ## Unreleased
 
+## 0.6.0
+
+- `render_design` can select one to four pages through a renderer's
+  `render_pages(design, page_numbers)` method. Reviews and optional main-model
+  image context label each page; superseded page images compact with their
+  render evidence.
+- `Myli(on_rendered_candidate=...)` provides an async callback with the validated
+  candidate and rendered images before visual review. Tools can access selected
+  pages through `ToolContext.rendered_page_artifacts`.
+- New injected OpenAI Responses main and vision adapters support stateless
+  function-call continuation and multi-image review. Vision schemas use
+  non-strict mode by default, with `strict_schema=True` available for compatible
+  schemas.
+- New batch asset-inspection and reference/render comparison helpers are
+  available in `myli.visual_tools`. Inspection caches are scoped by run, and
+  comparisons of multi-page renders require a selected `page_number`.
+- `format_tool_budget_prompt` and `ToolBudgetContextPolicy` expose configured
+  tool ceilings and remaining allowances to the model.
+
 ## 0.5.2
 
 - Candidate policies that reject a proposed design no longer consume the

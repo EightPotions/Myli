@@ -2,6 +2,7 @@
 
 from ._models import LiteLLMMainModel, LiteLLMVisionModel, OutputMode
 from .adapters import FunctionAssetSearch, FunctionRenderer
+from .budgets import ToolBudgetContextPolicy, format_tool_budget_prompt
 from .contracts import (
     EVENT_KINDS,
     AgentTool,
@@ -70,7 +71,7 @@ from .harness import HarnessLimits, Myli
 from .json_patch import JsonPatchLimits, apply_json_patch
 
 
-__version__ = "0.5.2"
+__version__ = "0.6.0"
 
 __all__ = [
     "EVENT_KINDS",
@@ -130,6 +131,7 @@ __all__ = [
     "StepHandler",
     "StepTrace",
     "ToolCall",
+    "ToolBudgetContextPolicy",
     "ToolContext",
     "ToolDecision",
     "ToolDefinition",
@@ -142,5 +144,6 @@ __all__ = [
     "VisualReviewRequest",
     "VisionModel",
     "apply_json_patch",
+    "format_tool_budget_prompt",
     "__version__",
 ]

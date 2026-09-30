@@ -190,9 +190,16 @@ rendered design or inspected asset preview. A successful render returns a
 run-scoped `render_ref`. A later `render_design` call can pass that reference as
 `base_render_ref` to apply its patch to the rendered candidate; Myli composes the
 chain into a patch relative to the original document. `commit_render` selects a
-render as the run's proposal without rendering again or persisting it. The final
-reasoning loop can opt into seeing successful candidate pixels directly by constructing
-the harness with `include_rendered_artifacts_in_main_context=True`. The structured
+render as the run's proposal without rendering again or persisting it. The main
+model can pass `page_numbers` (one to four distinct, 1-based values) when
+the renderer implements `render_pages(design, page_numbers)`. That method returns
+one `RenderedArtifact` per selected page; Myli sends them as separately labeled
+images in one visual-review request. Without `page_numbers`, Myli calls `render`.
+Applications can pass `on_rendered_candidate` to receive a copy of the validated
+candidate, its images, and selected page numbers after rendering and before visual
+review. The application decides whether to save or publish that candidate. The
+final reasoning loop can also see successful candidate pixels directly with
+`include_rendered_artifacts_in_main_context=True`. The structured
 vision review remains available as independent evidence. The render result states
 whether the proposal changed the current document, and older direct render
 images are compacted with their superseded render context. The final response should
@@ -203,6 +210,16 @@ proposal is returned. Uncommitted renders remain previews and do not affect the
 returned proposal fields. Committing requires editing to be enabled. A changed
 candidate cannot be rendered while editing is disabled, but the unchanged
 current design can be rendered diagnostically.
+
+`myli.integrations.openai_responses` provides model and vision adapters for an
+injected async Responses client. The vision adapter uses non-strict JSON Schema
+mode by default; set `strict_schema=True` when the supplied schema meets OpenAI's
+strict schema requirements. `myli.visual_tools` provides reusable batch
+inspection and reference/render comparison helpers; applications supply artifact
+loaders, review schemas, and result validation. A reference/render comparison of a
+multi-page render requires `page_number` to choose one of the rendered pages.
+`format_tool_budget_prompt` and `ToolBudgetContextPolicy` describe configured
+limits to the model; the harness and tool settings enforce them.
 
 ## Events, traces, and limits
 
@@ -241,9 +258,9 @@ indexes, non-JSON values, non-finite numbers, child moves, and candidate
 expansion.
 
 CancelledError is never wrapped. Cancellation propagates into model, renderer,
-vision, search, preview, and custom-tool work. All counters, assets, outcomes,
-and caches live in local run state, so one Myli instance can safely serve
-concurrent requests.
+vision, search, preview, and custom-tool work. Core counters, assets, outcomes,
+and preview caches live in local run state, so one Myli instance can safely serve
+concurrent requests. `BatchVisualInspector` keeps its own cache keyed by run ID.
 
 ## Development
 

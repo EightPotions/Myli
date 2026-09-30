@@ -43,7 +43,9 @@ VisionModel receives a VisualReviewRequest containing one or more labeled images
 the review prompt, optional system guidance, detail hints, and an optional JSON
 Schema. This keeps image order and semantic roles explicit across the main-agent to
 vision-agent boundary. The LiteLLM adapter validates structured responses before
-they become tool evidence.
+they become tool evidence. The injected OpenAI Responses adapters can also carry
+main-model function calls and labeled multi-image reviews; their vision adapter
+uses non-strict schema mode by default, leaving result validation to the caller.
 
 ## Evidence and policy
 
@@ -93,7 +95,10 @@ same artifact without owning duplicate caches.
 Rendering receives a strictly validated candidate. The returned artifact is
 validated before the configured vision model receives it. The model's textual or
 structured JSON review is a normal tool result; raw artifact bytes are excluded
-from traces. A
+from traces. Renderers that implement `render_pages` may return selected page
+artifacts in one call, and Myli reviews them together with page labels. The
+optional `on_rendered_candidate` callback runs after artifact validation and
+before vision review, so it can observe a candidate even if review fails. A
 successful render receives a run-scoped reference and can later be committed as
 the run proposal without rendering again. A subsequent render may use a successful
 reference as its base; its patch is applied to that candidate and the resulting
@@ -102,15 +107,17 @@ isolated run state and is revalidated with final-phase policy evidence; Myli nev
 applies or persists it.
 
 Application tools can access successful run-scoped render artifacts through
-``ToolContext.rendered_artifacts``. The mapping is transient and keyed by the same
-``render_ref`` values returned by ``render_design``; artifact bytes remain excluded
-from outcomes and persisted traces.
+``ToolContext.rendered_artifacts``. For selected page renders,
+``ToolContext.rendered_page_artifacts`` maps each ``render_ref`` to its page-numbered
+artifacts. Both mappings are transient; artifact bytes remain excluded from
+outcomes and persisted traces. The shared batch visual inspector caches reviews
+under the run ID so a reused asset ref cannot return another run's result.
 
 ## Isolation and ownership
 
-The Myli instance stores immutable configuration only. Tool counters, search
-budgets, aggregate provider and tool-result usage, canonical repetition
-signatures, assets, outcomes, preview caches, traces, and identifiers are created
-inside each run. Cancellation propagates through awaited work and is never
-wrapped. The application remains solely responsible for accepting, applying,
-and persisting a returned candidate.
+Core Myli run state holds tool counters, search budgets, aggregate provider and
+tool-result usage, canonical repetition signatures, assets, outcomes, preview
+caches, traces, and identifiers. Reusable application helpers may hold their own
+cache; `BatchVisualInspector` isolates entries with the run ID. Cancellation
+propagates through awaited work and is never wrapped. The application remains
+solely responsible for accepting, applying, and persisting a returned candidate.

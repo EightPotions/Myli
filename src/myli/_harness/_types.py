@@ -157,6 +157,8 @@ class _RenderProposal:
     document: dict[str, Any]
     patch: tuple[Mapping[str, Any], ...]
     artifact: RenderedArtifact
+    artifacts: tuple[RenderedArtifact, ...] = ()
+    page_numbers: tuple[int, ...] = ()
 
 
 @dataclass(slots=True)

@@ -365,7 +365,7 @@ class DefaultModelContextPolicy:
         for message in source:
             if message.role == "user" and isinstance(message.content, tuple):
                 rendered_refs = {
-                    part.label.removeprefix("Rendered candidate: ")
+                    part.label.removeprefix("Rendered candidate: ").split(", page ", 1)[0]
                     for part in message.content
                     if isinstance(part, ImageMessagePart) and part.label.startswith("Rendered candidate: ")
                 }
@@ -821,6 +821,7 @@ class ToolContext:
     tool_batch_id: str | None = None
     tool_batch_index: int | None = None
     tool_batch_size: int | None = None
+    rendered_page_artifacts: Mapping[str, Mapping[int, RenderedArtifact]] = field(default_factory=dict)
 
     @property
     def successful_tool_outcomes(self) -> tuple[ToolOutcome, ...]:

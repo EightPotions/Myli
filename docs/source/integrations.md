@@ -65,6 +65,44 @@ a cache hit. Adapter metadata includes `cache_usage` when the provider reports
 cache reads or writes and includes `cache_hit` only when the backend supplies an
 explicit boolean.
 
+### OpenAI Responses adapters
+
+`myli.integrations.openai_responses` provides adapters for an injected client
+whose `responses.create` method is asynchronous:
+
+```python
+from myli.integrations.openai_responses import (
+    OpenAIResponsesMainModel,
+    OpenAIResponsesVisionModel,
+)
+
+main_model = OpenAIResponsesMainModel(
+    client=async_client,
+    model="your-main-model",
+    max_tokens=4096,
+    reasoning_effort="medium",
+)
+vision_model = OpenAIResponsesVisionModel(
+    client=async_client,
+    model="your-vision-model",
+    max_tokens=1200,
+)
+myli = Myli(
+    design_spec=design_spec,
+    main_model=main_model,
+    vision_model=vision_model,
+    renderer=renderer,
+)
+```
+
+The main adapter sends stateless Responses requests, carries encrypted reasoning
+forward with function-call results, and requests JSON-object final text. Myli
+still validates final model output against its response and design contracts. The
+vision adapter sends all labeled images in one request. When a review supplies a
+JSON Schema, it uses non-strict schema mode by default. Set
+`strict_schema=True` only when that schema satisfies OpenAI's strict schema
+requirements; callers should validate the returned review either way.
+
 ### Model-context policy
 
 Myli calls a synchronous {py:class}`~myli.ModelContextPolicy` immediately before
@@ -101,6 +139,26 @@ The default compaction threshold is configurable with
 `evidence_ref` resolves to an object containing the original tool name, arguments,
 and complete result through `retrieve_evidence`.
 
+`ToolBudgetContextPolicy` extends the default policy with a model-facing status
+message showing remaining tool allowances. Pair it with
+`format_tool_budget_prompt` to describe the ceilings at the start of the run:
+
+```python
+from myli import ToolBudgetContextPolicy, format_tool_budget_prompt
+
+call_limits = {"lookup_brand": 3}
+myli = Myli(
+    ...,
+    instructions=format_tool_budget_prompt(call_limits),
+    model_context_policy=ToolBudgetContextPolicy(call_limits=call_limits),
+)
+```
+
+These helpers describe configured limits; `AgentTool.max_calls_per_run` and
+`HarnessLimits` enforce them. Keep the described values in sync with those
+limits. The policy can also report repeated-call and total tool-result-byte
+allowances.
+
 ## Rendering
 
 The renderer receives a document that already passed the `DesignSpec` validator
@@ -127,6 +185,23 @@ details. `inspect_asset` supports the same optional array for asset previews.
 Questions are bounded by {py:class}`~myli.HarnessLimits`, treated as untrusted
 data, and must be answered only from visible evidence.
 
+For a document with pages, a renderer may also implement
+`async render_pages(design, page_numbers)`. The model can then pass one to four
+distinct positive `page_numbers` to `render_design`; the method must return one
+`RenderedArtifact` per requested page in the same order. Myli validates each
+image and sends them together to the vision model with page labels. Calls without
+`page_numbers` still use `render(design)`. Successful page images are available to
+application tools in `ToolContext.rendered_page_artifacts[render_ref]`, keyed by
+page number. `ToolContext.rendered_artifacts[render_ref]` retains the first image
+for compatibility.
+
+The optional async `on_rendered_candidate(candidate, artifacts, page_numbers)`
+callback receives a copy of the validated candidate and all rendered images
+after rendering, before visual review. `page_numbers` is empty for a normal
+`render(design)` call. Because the callback runs before review, it can run even
+when review later fails and no successful `render_ref` is created. Its exceptions
+make the render tool call fail.
+
 A successful `render_design` call returns a run-scoped `render_ref`. Pass that
 reference back to `render_design` as `base_render_ref` to apply a revision patch
 to that rendered candidate. Incremental renders can be chained, and Myli composes
@@ -141,6 +216,26 @@ Before returning, candidate policies run in the `final` phase with every complet
 tool outcome. `RunResult.design`, `changed`, and `patch` describe the committed
 render, while uncommitted renders remain previews only. Committing a render
 requires `can_edit=True`.
+
+### Shared visual tools
+
+`myli.visual_tools` supplies helpers for application-defined `AgentTool`
+implementations. `BatchVisualInspector` loads a requested set of asset refs and
+reviews the images together. The application provides the loader, response
+schema, and result validator. Its cache is keyed by run ID, refs, questions, and
+presentation, so a ref reused in another run is loaded and reviewed again. By
+default, one request can include up to 16 distinct refs and eight questions. An
+optional contact-sheet builder supports a combined presentation.
+
+`ReferenceRenderComparator` compares a registered input image with a successful
+render. The application provides the comparison request handler, response
+schema, and result validator. Pass `reference_image_id` and `render_ref`; for a
+render with several selected pages, also pass `page_number`. The helper rejects
+an ambiguous or unselected page instead of silently comparing the first image.
+For a single selected page, it uses that page automatically. The default input
+kind is `attached_image`; any additional questions require answers numbered from
+one in the supplied order. These helpers do not register model tools on their
+own.
 
 ## Asset search
 

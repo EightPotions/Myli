@@ -43,14 +43,41 @@ class VisualToolsMixin:
         context: ToolContext,
     ) -> _CallExecution:
         argument_names = set(call.arguments)
-        if "patch" not in argument_names or not argument_names.issubset({"base_render_ref", "patch", "questions"}):
+        if "patch" not in argument_names or not argument_names.issubset(
+            {"base_render_ref", "patch", "questions", "page_numbers"}
+        ):
             return self._call_error(
                 state,
                 call,
                 failure_mode,
                 status="rejected",
-                message="render_design requires patch and accepts optional base_render_ref and questions.",
+                message="render_design requires patch and accepts optional base_render_ref, questions, and page_numbers.",
             )
+        page_numbers: tuple[int, ...] | None = None
+        if "page_numbers" in argument_names:
+            raw_pages = call.arguments["page_numbers"]
+            if (
+                not isinstance(raw_pages, list)
+                or not 1 <= len(raw_pages) <= 4
+                or any(type(number) is not int or number < 1 for number in raw_pages)
+                or len(set(raw_pages)) != len(raw_pages)
+            ):
+                return self._call_error(
+                    state,
+                    call,
+                    failure_mode,
+                    status="rejected",
+                    message="render_design page_numbers must contain 1 to 4 distinct positive integers.",
+                )
+            if not callable(getattr(self.renderer, "render_pages", None)):
+                return self._call_error(
+                    state,
+                    call,
+                    failure_mode,
+                    status="rejected",
+                    message="This renderer does not support page_numbers.",
+                )
+            page_numbers = tuple(raw_pages)
         try:
             questions = self._vision_questions(call.arguments["questions"]) if "questions" in argument_names else ()
         except (TypeError, ValueError) as exc:
@@ -133,20 +160,35 @@ class VisualToolsMixin:
             )
         state.render_calls += 1
         try:
-            artifact = await asyncio.wait_for(
-                self.renderer.render(candidate),  # type: ignore[union-attr]
+            render_result = (
+                self.renderer.render(candidate)  # type: ignore[union-attr]
+                if page_numbers is None
+                else self.renderer.render_pages(candidate, page_numbers)  # type: ignore[union-attr, attr-defined]
+            )
+            rendered = await asyncio.wait_for(
+                render_result,
                 timeout=self.limits.render_timeout_seconds,
             )
-            self._validate_artifact(artifact)
+            artifacts = (rendered,) if page_numbers is None else tuple(rendered)
+            if page_numbers is not None and len(artifacts) != len(page_numbers):
+                raise ValueError("The renderer returned the wrong number of page images.")
+            for artifact in artifacts:
+                self._validate_artifact(artifact)
+            if self.on_rendered_candidate is not None:
+                await self.on_rendered_candidate(copy.deepcopy(candidate), artifacts, page_numbers or ())
+            review_prompt = self._render_prompt(state, candidate, questions)
+            if page_numbers is not None:
+                review_prompt += "\nRendered page numbers: " + ", ".join(map(str, page_numbers)) + "."
             review = await self._review_with_trace(
                 VisualReviewRequest(
-                    images=(
+                    images=tuple(
                         VisualReviewImage(
                             artifact=artifact,
-                            label="Rendered design",
-                        ),
+                            label=("Rendered design" if page_numbers is None else f"Page {page_numbers[index]}"),
+                        )
+                        for index, artifact in enumerate(artifacts)
                     ),
-                    prompt=self._render_prompt(state, candidate, questions),
+                    prompt=review_prompt,
                     purpose="render_review",
                 ),
                 state=state,
@@ -178,7 +220,9 @@ class VisualToolsMixin:
         state.render_proposals[render_ref] = _RenderProposal(
             document=copy.deepcopy(candidate_document),
             patch=composed_patch,
-            artifact=artifact,
+            artifact=artifacts[0],
+            artifacts=artifacts,
+            page_numbers=page_numbers or (),
         )
         return self._call_success(
             state,
@@ -236,6 +280,8 @@ class VisualToolsMixin:
             document=copy.deepcopy(proposal.document),
             patch=tuple(copy.deepcopy(operation) for operation in proposal.patch),
             artifact=proposal.artifact,
+            artifacts=proposal.artifacts,
+            page_numbers=proposal.page_numbers,
         )
         return self._call_success(
             state,

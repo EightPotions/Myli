@@ -33,6 +33,7 @@ from myli import (
     ToolCall,
     ToolContext,
     ToolExecutionError,
+    VisualReviewImage,
     VisualReviewRequest,
     apply_json_patch,
 )
@@ -1207,6 +1208,212 @@ def test_agent_can_increment_a_render_and_commit_the_composed_patch() -> None:
         "type": "string",
         "minLength": 1,
     }
+
+
+def test_render_can_select_pages_for_visual_review() -> None:
+    class PageRenderer(FakeRenderer):
+        def __init__(self) -> None:
+            super().__init__()
+            self.selected_pages: list[tuple[int, ...]] = []
+
+        async def render_pages(
+            self, design: dict[str, Any], page_numbers: tuple[int, ...]
+        ) -> tuple[RenderedArtifact, ...]:
+            self.designs.append(design)
+            self.selected_pages.append(page_numbers)
+            return tuple(RenderedArtifact(f"page-{number}".encode(), "image/png") for number in page_numbers)
+
+    class PageVision(FakeVisionAgent):
+        def __init__(self) -> None:
+            super().__init__()
+            self.images: tuple[VisualReviewImage, ...] = ()
+
+        async def review(self, request: VisualReviewRequest) -> str:
+            self.images = request.images
+            return await super().review(request)
+
+    class PageArtifactCaptureTool(RenderArtifactCaptureTool):
+        def __init__(self) -> None:
+            super().__init__()
+            self.pages: dict[int, bytes] = {}
+
+        async def execute(self, arguments: dict[str, Any], context: ToolContext) -> Any:
+            self.pages = {
+                number: artifact.data
+                for number, artifact in context.rendered_page_artifacts[arguments["render_ref"]].items()
+            }
+            return {"page_numbers": list(self.pages)}
+
+    renderer = PageRenderer()
+    vision = PageVision()
+    capture = PageArtifactCaptureTool()
+    model = FakeMainAgent(
+        [
+            ModelResponse(
+                tool_calls=(
+                    ToolCall(
+                        id="render-pages",
+                        name="render_design",
+                        arguments={"patch": [], "page_numbers": [2, 1]},
+                    ),
+                )
+            ),
+            ModelResponse(
+                tool_calls=(
+                    ToolCall(
+                        id="capture-pages",
+                        name="inspect_render_artifact",
+                        arguments={"render_ref": "render:1"},
+                    ),
+                )
+            ),
+            ModelResponse(content=json.dumps({"message": "Reviewed both pages.", "patch": None})),
+        ]
+    )
+    harness = Myli(
+        main_model=model,
+        vision_model=vision,
+        design_spec=DESIGN_SPEC,
+        renderer=renderer,
+        tools=(capture,),
+        include_rendered_artifacts_in_main_context=True,
+    )
+
+    result = asyncio.run(
+        harness.run(
+            request="Review both pages.",
+            design=CURRENT_DESIGN,
+            capabilities={"render.inspect"},
+        )
+    )
+
+    assert result.message == "Reviewed both pages."
+    assert capture.pages == {2: b"page-2", 1: b"page-1"}
+    assert renderer.selected_pages == [(2, 1)]
+    assert [(image.label, image.artifact.data) for image in vision.images] == [
+        ("Page 2", b"page-2"),
+        ("Page 1", b"page-1"),
+    ]
+    assert "Rendered page numbers: 2, 1." in vision.reviews[0][1]
+    rendered_message = next(
+        message
+        for message in model.requests[1].messages
+        if isinstance(message.content, tuple) and any(isinstance(part, ImageMessagePart) for part in message.content)
+    )
+    assert [part.artifact.data for part in rendered_message.content if isinstance(part, ImageMessagePart)] == [
+        b"page-2",
+        b"page-1",
+    ]
+
+
+def test_superseded_page_images_are_compacted() -> None:
+    class PageRenderer(FakeRenderer):
+        async def render_pages(
+            self, design: dict[str, Any], page_numbers: tuple[int, ...]
+        ) -> tuple[RenderedArtifact, ...]:
+            return tuple(RenderedArtifact(f"{design['background']}:page-{number}".encode()) for number in page_numbers)
+
+    def check_compacted_images(request: ModelRequest) -> ModelResponse:
+        labels = [
+            part.label
+            for message in request.messages
+            if isinstance(message.content, tuple)
+            for part in message.content
+            if isinstance(part, ImageMessagePart)
+        ]
+        assert labels == [
+            "Rendered candidate: render:3, page 2",
+            "Rendered candidate: render:3, page 1",
+        ]
+        return ModelResponse(content=json.dumps({"message": "Reviewed.", "patch": None}))
+
+    responses = [
+        ModelResponse(
+            tool_calls=(
+                ToolCall(
+                    id=f"render-{index}",
+                    name="render_design",
+                    arguments={
+                        "patch": [
+                            {
+                                "op": "replace",
+                                "path": "/background",
+                                "value": f"#{index}{index}{index}{index}{index}{index}",
+                            }
+                        ],
+                        "page_numbers": [2, 1],
+                    },
+                ),
+            )
+        )
+        for index in range(1, 4)
+    ]
+    model = FakeMainAgent([*responses, check_compacted_images])
+    harness = Myli(
+        main_model=model,
+        vision_model=FakeVisionAgent(),
+        design_spec=DESIGN_SPEC,
+        renderer=PageRenderer(),
+        include_rendered_artifacts_in_main_context=True,
+    )
+
+    result = asyncio.run(
+        harness.run(
+            request="Review the pages.",
+            design=CURRENT_DESIGN,
+            can_edit=True,
+        )
+    )
+
+    assert result.message == "Reviewed."
+
+
+def test_render_callback_runs_before_visual_review() -> None:
+    events: list[str] = []
+
+    class OrderedVision(FakeVisionAgent):
+        async def review(self, request: VisualReviewRequest) -> str:
+            events.append("review")
+            return await super().review(request)
+
+    async def on_rendered(
+        candidate: dict[str, Any],
+        artifacts: tuple[RenderedArtifact, ...],
+        page_numbers: tuple[int, ...],
+    ) -> None:
+        assert candidate == CURRENT_DESIGN
+        assert [artifact.data for artifact in artifacts] == [b"rendered-poster"]
+        assert page_numbers == ()
+        candidate["background"] = "#000000"
+        events.append("rendered")
+
+    model = FakeMainAgent(
+        [
+            ModelResponse(
+                tool_calls=(
+                    ToolCall(
+                        id="render",
+                        name="render_design",
+                        arguments={"patch": []},
+                    ),
+                )
+            ),
+            ModelResponse(content=json.dumps({"message": "Reviewed.", "patch": None})),
+        ]
+    )
+    renderer = FakeRenderer()
+    harness = Myli(
+        main_model=model,
+        vision_model=OrderedVision(),
+        design_spec=DESIGN_SPEC,
+        renderer=renderer,
+        on_rendered_candidate=on_rendered,
+    )
+
+    asyncio.run(harness.run(request="Review it.", design=CURRENT_DESIGN))
+
+    assert events == ["rendered", "review"]
+    assert renderer.designs[0] == CURRENT_DESIGN
 
 
 def test_incremental_render_rejects_an_unknown_base_without_rendering() -> None:
@@ -2466,7 +2673,8 @@ def test_patch_schemas_do_not_embed_the_complete_design_schema() -> None:
     )
 
     render_schema = harness._tool_definitions[0].input_schema
-    assert set(render_schema["properties"]) == {"base_render_ref", "patch", "questions"}
+    assert set(render_schema["properties"]) == {"base_render_ref", "patch", "questions", "page_numbers"}
+    assert render_schema["properties"]["page_numbers"]["maxItems"] == 4
     assert render_schema["properties"]["questions"]["maxItems"] == 8
     assert "$defs" not in render_schema
     commit_schema = harness._tool_definitions[1].input_schema

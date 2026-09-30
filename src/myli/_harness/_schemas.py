@@ -29,7 +29,9 @@ class SchemaMixin:
                         "Render a validated current or proposed design and receive "
                         "visual feedback. Patch is relative to the current design unless "
                         "base_render_ref selects a previously rendered candidate. "
-                        "Optionally ask one or more open questions about the rendered image. "
+                        "Optionally ask one or more open questions about the rendered images. "
+                        "When supported by the renderer, page_numbers selects one or more "
+                        "1-based pages to send as separate images in one visual review. "
                         "A successful call returns a render_ref that commit_render can select "
                         "without rendering again."
                     ),
@@ -39,6 +41,13 @@ class SchemaMixin:
                             "base_render_ref": {"type": "string", "minLength": 1},
                             "patch": self._json_patch_schema(),
                             "questions": self._vision_questions_schema(),
+                            "page_numbers": {
+                                "type": "array",
+                                "items": {"type": "integer", "minimum": 1},
+                                "minItems": 1,
+                                "maxItems": 4,
+                                "uniqueItems": True,
+                            },
                         },
                         "required": ["patch"],
                         "additionalProperties": False,

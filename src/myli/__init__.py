@@ -4,6 +4,7 @@ from ._models import LiteLLMMainModel, LiteLLMVisionModel, OutputMode
 from .adapters import FunctionAssetSearch, FunctionRenderer
 from .budgets import ToolBudgetContextPolicy, format_tool_budget_prompt
 from .contracts import (
+    DEFAULT_VISUAL_REVIEW_SCHEMA,
     EVENT_KINDS,
     AgentTool,
     Allow,
@@ -83,6 +84,7 @@ from .json_patch import JsonPatchLimits, apply_json_patch
 __version__ = "0.8.0"
 
 __all__ = [
+    "DEFAULT_VISUAL_REVIEW_SCHEMA",
     "EVENT_KINDS",
     "AgentTool",
     "Allow",

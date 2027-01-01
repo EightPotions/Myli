@@ -190,6 +190,8 @@ class _RenderProposal:
     page_numbers: tuple[int, ...] = ()
     render_ref: str = ""
     candidate: Any = None
+    base_render_ref: str | None = None
+    revision_patch: tuple[Mapping[str, Any], ...] = ()
 
 
 @dataclass(slots=True)
@@ -225,6 +227,7 @@ class _RunState(Generic[TDesign]):
     evidence: dict[str, Any] = field(default_factory=dict)
     compacted_render_context: bool = False
     render_proposals: dict[str, _RenderProposal] = field(default_factory=dict)
+    render_reviews: dict[str, str | dict[str, Any]] = field(default_factory=dict)
     committed_render: _RenderProposal | None = None
     model_calls: list[ModelCallTrace] = field(default_factory=list)
     next_model_call_index: int = 0

@@ -9,6 +9,9 @@ import uuid
 from collections.abc import Awaitable, Callable, Collection, Mapping, Sequence
 from typing import Any, Generic, Literal
 
+from jsonschema import Draft202012Validator
+from jsonschema.exceptions import SchemaError
+
 from ._harness._configuration import ConfigurationMixin
 from ._harness._helpers import (
     _canonical_json,
@@ -30,7 +33,7 @@ from ._harness._types import (
     _RunState,
 )
 from ._harness._visual import VisualToolsMixin
-from ._json import canonical_json_dumps
+from ._json import canonical_json_dumps, canonical_json_value
 from ._models import (
     DEFAULT_VISION_SYSTEM_PROMPT,
     LiteLLMMainModel,
@@ -130,6 +133,8 @@ class Myli(
         rendered_artifact_detail: ImageDetail = "high",
         enable_view_artifact: bool | None = None,
         image_cropper: ImageCropper | ImageCropperFunction | None = None,
+        render_review_schema: Mapping[str, Any] | None = None,
+        render_review_schema_name: str = "visual_review",
         stable_tool_definitions: bool = False,
         model_context_policy: ModelContextPolicy | None = None,
         reasoning_level: ReasoningLevel | str | None = None,
@@ -207,6 +212,20 @@ class Myli(
         if enable_view_artifact is not None and not isinstance(enable_view_artifact, bool):
             raise ConfigurationError("enable_view_artifact must be boolean or None.")
         self.enable_view_artifact = enable_view_artifact
+        if render_review_schema is not None:
+            if not isinstance(render_review_schema, Mapping):
+                raise ConfigurationError("render_review_schema must be a mapping or None.")
+            try:
+                normalized_review_schema: Mapping[str, Any] | None = canonical_json_value(render_review_schema)
+                Draft202012Validator.check_schema(normalized_review_schema)
+            except (SchemaError, TypeError, ValueError) as exc:
+                raise ConfigurationError(f"render_review_schema is invalid: {exc}") from exc
+        else:
+            normalized_review_schema = None
+        self.render_review_schema = normalized_review_schema
+        if not isinstance(render_review_schema_name, str) or not render_review_schema_name.strip():
+            raise ConfigurationError("render_review_schema_name cannot be empty.")
+        self.render_review_schema_name = render_review_schema_name.strip()
         if not isinstance(stable_tool_definitions, bool):
             raise ConfigurationError("stable_tool_definitions must be boolean.")
         self.stable_tool_definitions = stable_tool_definitions

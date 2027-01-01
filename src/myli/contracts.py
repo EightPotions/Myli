@@ -812,6 +812,71 @@ class ImageCropper(Protocol):
 ImageCropperFunction = Callable[[RenderedArtifact, CropRegion], Awaitable[RenderedArtifact]]
 
 
+DEFAULT_VISUAL_REVIEW_SCHEMA: Mapping[str, Any] = {
+    "type": "object",
+    "properties": {
+        "summary": {"type": "string", "minLength": 1},
+        "ready_to_commit": {"type": "boolean"},
+        "findings": {
+            "type": "array",
+            "items": {
+                "type": "object",
+                "properties": {
+                    "id": {"type": "string", "minLength": 1},
+                    "severity": {"type": "string", "enum": ["low", "medium", "high"]},
+                    "category": {"type": "string", "minLength": 1},
+                    "target": {"type": ["string", "null"]},
+                    "region": {
+                        "anyOf": [
+                            {"type": "null"},
+                            {
+                                "type": "object",
+                                "properties": {
+                                    "x": {"type": "number", "minimum": 0, "maximum": 1},
+                                    "y": {"type": "number", "minimum": 0, "maximum": 1},
+                                    "width": {"type": "number", "exclusiveMinimum": 0, "maximum": 1},
+                                    "height": {"type": "number", "exclusiveMinimum": 0, "maximum": 1},
+                                },
+                                "required": ["x", "y", "width", "height"],
+                                "additionalProperties": False,
+                            },
+                        ]
+                    },
+                    "issue": {"type": "string", "minLength": 1},
+                    "suggested_fix": {"type": "string", "minLength": 1},
+                    "resolved": {"type": "boolean"},
+                },
+                "required": [
+                    "id",
+                    "severity",
+                    "category",
+                    "target",
+                    "region",
+                    "issue",
+                    "suggested_fix",
+                    "resolved",
+                ],
+                "additionalProperties": False,
+            },
+        },
+        "answers": {
+            "type": "array",
+            "items": {
+                "type": "object",
+                "properties": {
+                    "question_number": {"type": "integer", "minimum": 1},
+                    "answer": {"type": "string", "minLength": 1},
+                },
+                "required": ["question_number", "answer"],
+                "additionalProperties": False,
+            },
+        },
+    },
+    "required": ["summary", "ready_to_commit", "findings", "answers"],
+    "additionalProperties": False,
+}
+
+
 @runtime_checkable
 class DesignRenderer(Protocol[TDesignContra]):
     """Application-owned rendering boundary."""

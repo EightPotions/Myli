@@ -11,6 +11,7 @@ from typing import Any
 import pytest
 
 from myli import (
+    DEFAULT_VISUAL_REVIEW_SCHEMA,
     Allow,
     Asset,
     CandidateContext,
@@ -2715,6 +2716,9 @@ def test_patch_schemas_do_not_embed_the_complete_design_schema() -> None:
         "base_render_ref",
         "patch",
         "questions",
+        "intent",
+        "compare_with_render_ref",
+        "reference_artifact_id",
         "page_numbers",
         "reasoning_level",
         "review",
@@ -2725,7 +2729,14 @@ def test_patch_schemas_do_not_embed_the_complete_design_schema() -> None:
     assert "$defs" not in render_schema
 
     review_schema = next(defn for defn in harness._tool_definitions if defn.name == "review_render").input_schema
-    assert set(review_schema["properties"]) == {"render_ref", "questions", "reasoning_level"}
+    assert set(review_schema["properties"]) == {
+        "render_ref",
+        "questions",
+        "intent",
+        "compare_with_render_ref",
+        "reference_artifact_id",
+        "reasoning_level",
+    }
 
     fixed_harness = Myli(
         main_model=FakeMainAgent([]),
@@ -2739,6 +2750,9 @@ def test_patch_schemas_do_not_embed_the_complete_design_schema() -> None:
         "base_render_ref",
         "patch",
         "questions",
+        "intent",
+        "compare_with_render_ref",
+        "reference_artifact_id",
         "page_numbers",
         "review",
     }
@@ -4482,25 +4496,6 @@ def test_direct_main_agent_sight_defaults_for_inputs_and_renders() -> None:
     assert [call.purpose for call in result.model_calls] == ["main", "main"]
 
 
-def test_direct_sight_configuration_validation() -> None:
-    with pytest.raises(ConfigurationError, match="auto_review_renders requires a vision_model"):
-        Myli(main_model=FakeMainAgent([]), design_spec=DESIGN_SPEC, renderer=FakeRenderer(), auto_review_renders=True)
-
-    with pytest.raises(ConfigurationError, match="require vision_model"):
-        Myli(model="openai/test", design_spec=DESIGN_SPEC, vision_base_url="https://vision.example.test")
-
-    with pytest.raises(ConfigurationError, match="rendered_artifact_detail"):
-        Myli(
-            main_model=FakeMainAgent([]),
-            design_spec=DESIGN_SPEC,
-            renderer=FakeRenderer(),
-            rendered_artifact_detail="ultra",  # type: ignore[arg-type]
-        )
-
-    with pytest.raises(ValueError, match="x \\+ width"):
-        CropRegion(x=0.8, y=0.0, width=0.5, height=0.5)
-
-
 def test_view_artifact_inspects_renders_pages_inputs_assets_and_crops() -> None:
     class PageRenderer(FakeRenderer):
         async def render_pages(
@@ -4532,7 +4527,9 @@ def test_view_artifact_inspects_renders_pages_inputs_assets_and_crops() -> None:
         ref = searched_asset_ref(request, source="library", asset_id="photo-1")
         return ModelResponse(
             tool_calls=(
+                # Rejected: missing selector (does not consume view budget)
                 ToolCall(id="v-invalid", name="view_artifact", arguments={}),
+                # Rejected: crop on multi-page render without page_number
                 ToolCall(
                     id="v-bad-crop",
                     name="view_artifact",
@@ -4541,6 +4538,7 @@ def test_view_artifact_inspects_renders_pages_inputs_assets_and_crops() -> None:
                         "crop": {"x": 0.1, "y": 0.1, "width": 0.2, "height": 0.2},
                     },
                 ),
+                # View page 2 with crop
                 ToolCall(
                     id="v-render-crop",
                     name="view_artifact",
@@ -4551,16 +4549,19 @@ def test_view_artifact_inspects_renders_pages_inputs_assets_and_crops() -> None:
                         "crop": {"x": 0.25, "y": 0.0, "width": 0.5, "height": 0.5},
                     },
                 ),
+                # View hidden input artifact on demand
                 ToolCall(
                     id="v-input",
                     name="view_artifact",
                     arguments={"input_artifact_id": "hidden-ref", "detail": "low"},
                 ),
+                # View discovered asset preview
                 ToolCall(
                     id="v-asset",
                     name="view_artifact",
                     arguments={"asset_ref": ref},
                 ),
+                # Exceeds max_artifact_views=3
                 ToolCall(
                     id="v-over-budget",
                     name="view_artifact",
@@ -4642,10 +4643,12 @@ def test_view_artifact_inspects_renders_pages_inputs_assets_and_crops() -> None:
     assert outcomes["v-asset"].succeeded
     assert outcomes["v-over-budget"].status == "rejected"
     assert "budget is exhausted" in (outcomes["v-over-budget"].message or "")
+    # Raw artifact bytes never leak into traces.
     trace_json = json.dumps([trace.to_dict() for trace in result.traces])
     assert "cropped-bytes" not in trace_json
     assert "asset-preview-bytes" not in trace_json
 
+    # Disabling view_artifact removes it from tool definitions and rejects direct calls.
     disabled_model = FakeMainAgent(
         [
             ModelResponse(
@@ -4687,6 +4690,7 @@ def test_default_model_context_policy_compacts_superseded_view_artifact_calls() 
         assert tool_results["v1"]["tool"] == "view_artifact"
         assert tool_results["v2"]["status"] == "superseded"
         assert tool_results["v3"]["input_artifact_id"] == "a3"
+        # Only the latest view_artifact retains its ImageMessagePart in tool messages.
         tool_image_labels = [
             part.label
             for msg in request.messages
@@ -4725,3 +4729,183 @@ def test_default_model_context_policy_compacts_superseded_view_artifact_calls() 
         harness.run(request="Inspect inputs one by one.", design=CURRENT_DESIGN, input_artifacts=inputs)
     )
     assert result.message == "Compacted."
+
+
+def test_delta_reference_and_structured_render_reviews_enrich_vision_context() -> None:
+    class LayoutRenderer(FakeRenderer):
+        async def render(self, design: dict[str, Any]) -> RenderedArtifact:
+            self.designs.append(design)
+            return RenderedArtifact(
+                f"render-{design['background']}".encode(),
+                "image/png",
+                {
+                    "width": 1000,
+                    "height": 800,
+                    "elements": [{"id": "bg", "pointer": "/background", "bbox": [0, 0, 1000, 800]}],
+                },
+            )
+
+    vision_requests: list[VisualReviewRequest] = []
+    structured_reviews = iter(
+        [
+            {
+                "summary": "Background is too bright.",
+                "ready_to_commit": False,
+                "findings": [
+                    {
+                        "id": "f1",
+                        "severity": "high",
+                        "category": "contrast",
+                        "target": "/background",
+                        "region": {"x": 0.0, "y": 0.0, "width": 1.0, "height": 1.0},
+                        "issue": "Low text contrast against #111111.",
+                        "suggested_fix": "Use #222222.",
+                        "resolved": False,
+                    }
+                ],
+                "answers": [],
+            },
+            {
+                "summary": "Contrast improved and matches reference.",
+                "ready_to_commit": True,
+                "findings": [
+                    {
+                        "id": "f1",
+                        "severity": "high",
+                        "category": "contrast",
+                        "target": "/background",
+                        "region": {"x": 0.0, "y": 0.0, "width": 1.0, "height": 1.0},
+                        "issue": "Low text contrast against #111111.",
+                        "suggested_fix": "Use #222222.",
+                        "resolved": True,
+                    }
+                ],
+                "answers": [{"question_number": 1, "answer": "Yes, it matches the reference tone."}],
+            },
+        ]
+    )
+
+    class StructuredVision:
+        async def review(self, request: VisualReviewRequest) -> dict[str, Any]:
+            vision_requests.append(request)
+            return next(structured_reviews)
+
+    model = FakeMainAgent(
+        [
+            ModelResponse(
+                tool_calls=(
+                    ToolCall(
+                        id="r1",
+                        name="render_design",
+                        arguments={"patch": [{"op": "replace", "path": "/background", "value": "#111111"}]},
+                    ),
+                )
+            ),
+            ModelResponse(
+                tool_calls=(
+                    ToolCall(
+                        id="rev1",
+                        name="review_render",
+                        arguments={"render_ref": "render:1"},
+                    ),
+                )
+            ),
+            ModelResponse(
+                tool_calls=(
+                    ToolCall(
+                        id="r2",
+                        name="render_design",
+                        arguments={
+                            "base_render_ref": "render:1",
+                            "patch": [{"op": "replace", "path": "/background", "value": "#222222"}],
+                        },
+                    ),
+                )
+            ),
+            ModelResponse(
+                tool_calls=(
+                    ToolCall(
+                        id="rev2",
+                        name="review_render",
+                        arguments={
+                            "render_ref": "render:2",
+                            "compare_with_render_ref": "render:1",
+                            "reference_artifact_id": "ref-1",
+                            "intent": "Fix low contrast finding f1.",
+                            "questions": ["Does the tone match the reference?"],
+                        },
+                    ),
+                )
+            ),
+            ModelResponse(
+                content=json.dumps(
+                    {
+                        "message": "Fixed and verified.",
+                        "patch": None,
+                        "selected_render_ref": "render:2",
+                    }
+                )
+            ),
+        ]
+    )
+    harness = Myli(
+        main_model=model,
+        vision_model=StructuredVision(),
+        design_spec=DESIGN_SPEC,
+        renderer=LayoutRenderer(),
+        render_review_schema=DEFAULT_VISUAL_REVIEW_SCHEMA,
+        render_review_schema_name="poster_review",
+    )
+
+    result = asyncio.run(
+        harness.run(
+            request="Match the reference contrast.",
+            design=CURRENT_DESIGN,
+            can_edit=True,
+            input_artifacts=(InputArtifact(id="ref-1", artifact=RenderedArtifact(b"reference-img", "image/png")),),
+        )
+    )
+
+    assert result.design == {"background": "#222222", "elements": []}
+    assert len(vision_requests) == 2
+
+    second_req = vision_requests[1]
+    assert second_req.response_schema == DEFAULT_VISUAL_REVIEW_SCHEMA
+    assert second_req.response_schema_name == "poster_review"
+    assert second_req.reasoning_level == ReasoningLevel.DEEP
+    assert [(img.label, img.artifact.data) for img in second_req.images] == [
+        ("Reference artifact: ref-1", b"reference-img"),
+        ("Previous render (render:1)", b"render-#111111"),
+        ("Current render (render:2)", b"render-#222222"),
+    ]
+    assert "Fix low contrast finding f1." in second_req.prompt
+    assert '"value":"#222222"' in second_req.prompt
+    assert "Low text contrast against #111111." in second_req.prompt
+    assert '"/background"' in second_req.prompt
+    assert "Does the tone match the reference?" in second_req.prompt
+
+
+def test_new_visual_configuration_validation() -> None:
+    with pytest.raises(ConfigurationError, match="auto_review_renders requires a vision_model"):
+        Myli(main_model=FakeMainAgent([]), design_spec=DESIGN_SPEC, renderer=FakeRenderer(), auto_review_renders=True)
+
+    with pytest.raises(ConfigurationError, match="require vision_model"):
+        Myli(model="openai/test", design_spec=DESIGN_SPEC, vision_base_url="https://vision.example.test")
+
+    with pytest.raises(ConfigurationError, match="rendered_artifact_detail"):
+        Myli(
+            main_model=FakeMainAgent([]),
+            design_spec=DESIGN_SPEC,
+            renderer=FakeRenderer(),
+            rendered_artifact_detail="ultra",  # type: ignore[arg-type]
+        )
+
+    with pytest.raises(ConfigurationError, match="render_review_schema"):
+        Myli(
+            main_model=FakeMainAgent([]),
+            design_spec=DESIGN_SPEC,
+            render_review_schema={"type": "not-a-valid-json-schema-type"},
+        )
+
+    with pytest.raises(ValueError, match="x \\+ width"):
+        CropRegion(x=0.8, y=0.0, width=0.5, height=0.5)

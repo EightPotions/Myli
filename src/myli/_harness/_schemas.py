@@ -39,11 +39,14 @@ class SchemaMixin:
                 render_properties["review"] = {
                     "type": "boolean",
                     "description": (
-                        "Whether to run visual review immediately (default true). "
+                        "Whether to run independent visual review immediately (default true). "
                         "Set false to preview a render without invoking the vision model."
                     ),
                 }
                 render_properties["questions"] = self._vision_questions_schema()
+                render_properties["intent"] = self._review_intent_schema()
+                render_properties["compare_with_render_ref"] = {"type": "string", "minLength": 1}
+                render_properties["reference_artifact_id"] = {"type": "string", "minLength": 1}
                 if self.render_review_reasoning_level == "auto":
                     render_properties["reasoning_level"] = self._reasoning_level_schema()
                 render_description = (
@@ -51,12 +54,12 @@ class SchemaMixin:
                     "visual feedback. Patch is relative to the current design unless "
                     "base_render_ref selects a previously rendered candidate. Set review=false "
                     "to preview a render without paying for a vision request. "
-                    "Optionally ask one or more open questions about the rendered images. "
+                    "Optionally provide intent, questions, compare_with_render_ref, or "
+                    "reference_artifact_id for targeted visual review. "
                     "When supported by the renderer, page_numbers selects one or more "
-                    "1-based pages to send as separate images in one visual review. "
-                    "A successful call returns a render_ref that you can select directly "
-                    "via selected_render_ref in the final response (with patch null) or "
-                    "via commit_render without rendering again."
+                    "1-based pages to render. A successful call returns a render_ref that "
+                    "you can select directly via selected_render_ref in the final response "
+                    "(with patch null) or via commit_render without rendering again."
                 )
             else:
                 render_description = (
@@ -91,6 +94,9 @@ class SchemaMixin:
                 review_properties: dict[str, Any] = {
                     "render_ref": {"type": "string", "minLength": 1},
                     "questions": self._vision_questions_schema(),
+                    "intent": self._review_intent_schema(),
+                    "compare_with_render_ref": {"type": "string", "minLength": 1},
+                    "reference_artifact_id": {"type": "string", "minLength": 1},
                 }
                 if self.render_review_reasoning_level == "auto":
                     review_properties["reasoning_level"] = self._reasoning_level_schema()
@@ -98,9 +104,10 @@ class SchemaMixin:
                     ToolDefinition(
                         name=REVIEW_RENDER_TOOL_NAME,
                         description=(
-                            "Run visual review on an already-rendered candidate identified by "
-                            "render_ref without rendering again. Optionally ask one or more open "
-                            "questions about the rendered images."
+                            "Run an independent visual review on an already-rendered candidate "
+                            "identified by render_ref without rendering again. Optionally pass "
+                            "intent, open questions, compare_with_render_ref (before/after), "
+                            "or reference_artifact_id (reference comparison)."
                         ),
                         input_schema={
                             "type": "object",
@@ -400,6 +407,14 @@ class SchemaMixin:
         if self.enable_view_artifact is False:
             return False
         return self.renderer is not None or bool(self._search_providers) or bool(state.input_artifacts)
+
+    def _review_intent_schema(self) -> dict[str, Any]:
+        return {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": self.limits.max_vision_question_chars,
+            "description": "Optional brief description of what this revision intended to change or fix.",
+        }
 
     def _vision_questions_schema(self) -> dict[str, Any]:
         return {

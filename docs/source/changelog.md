@@ -5,6 +5,19 @@ the public contracts evolve.
 
 ## Unreleased
 
+## 0.8.0
+
+- Final responses can now include optional `selected_render_ref` (with
+  `patch: null`) to select a previously rendered candidate directly without an
+  extra `commit_render` model round-trip. Exposed `selected_render_ref` on
+  `CandidateContext` and `RunResult`; `commit_render` remains supported.
+- Separated rendering from visual review: `renderer`, `render_design`,
+  `commit_render`, `on_rendered_candidate`, and
+  `include_rendered_artifacts_in_main_context=True` now work without a
+  `vision_model`. Added `Myli(..., auto_review_renders=False)`, per-call
+  `render_design(..., review=False)` opt-out, a separate `parallel_safe`
+  `review_render` tool, and `HarnessLimits.max_render_reviews`.
+
 ## 0.7.1
 
 - Streamlined `README.md` for PyPI and updated the Sphinx reference and guides

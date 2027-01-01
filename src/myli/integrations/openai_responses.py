@@ -12,6 +12,7 @@ from .._json import canonical_json_dumps, canonical_json_value, strict_json_load
 from .._models import (
     _MODEL_METADATA_CAPTURE,
     _provider_error,
+    _request_run_fingerprint,
     _tool_order,
     _validated_reasoning_effort_map,
 )
@@ -74,7 +75,7 @@ def _tool_call(call_id: Any, name: Any, raw_arguments: Any) -> ToolCall:
             raise ModelProtocolError(
                 f"Tool {name} returned invalid JSON arguments at line {exc.lineno}, column {exc.colno}."
             ) from exc
-        except (TypeError, ValueError) as exc:
+        except (TypeError, ValueError, RecursionError) as exc:
             raise ModelProtocolError(f"Tool {name} returned invalid JSON arguments: {exc}") from exc
     elif isinstance(raw_arguments, Mapping):
         arguments = dict(raw_arguments)
@@ -84,7 +85,7 @@ def _tool_call(call_id: Any, name: Any, raw_arguments: Any) -> ToolCall:
         raise ModelProtocolError(f"Tool {name} arguments must be a JSON object.")
     try:
         validate_json_value(arguments)
-    except (TypeError, ValueError) as exc:
+    except (TypeError, ValueError, RecursionError) as exc:
         raise ModelProtocolError(f"Tool {name} arguments must contain valid JSON values.") from exc
     return ToolCall(id=call_id, name=name, arguments=arguments)
 
@@ -149,21 +150,29 @@ class OpenAIResponsesMainModel:
         self.reasoning_effort = reasoning_effort
         self.reasoning_effort_map = _validated_reasoning_effort_map(reasoning_effort_map)
         self.max_cached_reasoning_calls = max_cached_reasoning_calls
-        self._reasoning_by_call_id: OrderedDict[str, list[dict[str, Any]]] = OrderedDict()
+        self._reasoning_by_call_id: OrderedDict[tuple[str, str], list[dict[str, Any]]] = OrderedDict()
 
-    def _get_reasoning(self, call_id: str) -> list[dict[str, Any]] | None:
-        reasoning = self._reasoning_by_call_id.get(call_id)
+    def _get_reasoning(self, run_fingerprint: str, call_id: str) -> list[dict[str, Any]] | None:
+        key = (run_fingerprint, call_id)
+        reasoning = self._reasoning_by_call_id.get(key)
         if reasoning is not None:
-            self._reasoning_by_call_id.move_to_end(call_id)
+            self._reasoning_by_call_id.move_to_end(key)
         return reasoning
 
-    def _remember_reasoning(self, call_id: str, reasoning: list[dict[str, Any]]) -> None:
-        self._reasoning_by_call_id[call_id] = reasoning
-        self._reasoning_by_call_id.move_to_end(call_id)
+    def _remember_reasoning(
+        self,
+        run_fingerprint: str,
+        call_id: str,
+        reasoning: list[dict[str, Any]],
+    ) -> None:
+        key = (run_fingerprint, call_id)
+        self._reasoning_by_call_id[key] = reasoning
+        self._reasoning_by_call_id.move_to_end(key)
         while len(self._reasoning_by_call_id) > self.max_cached_reasoning_calls:
             self._reasoning_by_call_id.popitem(last=False)
 
     async def complete(self, request: ModelRequest) -> ModelResponse:
+        run_fingerprint = _request_run_fingerprint(request.messages)
         inputs: list[dict[str, Any]] = []
         for message in request.messages:
             if message.role == "tool":
@@ -179,7 +188,7 @@ class OpenAIResponsesMainModel:
                 )
                 continue
             if message.tool_calls:
-                reasoning = self._get_reasoning(message.tool_calls[0].id)
+                reasoning = self._get_reasoning(run_fingerprint, message.tool_calls[0].id)
                 if reasoning:
                     inputs.extend(copy.deepcopy(reasoning))
             if message.content is not None:
@@ -253,7 +262,7 @@ class OpenAIResponsesMainModel:
                     )
                 )
         for call in calls:
-            self._remember_reasoning(call.id, reasoning)
+            self._remember_reasoning(run_fingerprint, call.id, reasoning)
         return ModelResponse(
             content=_value(response, "output_text") or None,
             tool_calls=tuple(calls),

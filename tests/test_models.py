@@ -1172,3 +1172,77 @@ def test_litellm_main_replays_reasoning_content_and_bounds_provider_state_cache(
 
     with pytest.raises(ConfigurationError, match="max_cached_provider_state"):
         LiteLLMMainModel(model="openai/test", max_cached_provider_state=0, completion=completion)
+
+
+def test_litellm_adapters_isolate_nested_options_avoid_global_tool_cache_and_guard_deep_json() -> None:
+    from myli._models import _stable_tool_content
+
+    assert not hasattr(_stable_tool_content, "cache_info")
+
+    seen_main: list[dict] = []
+    seen_vision: list[dict] = []
+
+    async def mutating_main(**kwargs):
+        seen_main.append(
+            {
+                "points": list(kwargs["cache_control_injection_points"]),
+                "extra": dict(kwargs["extra_body"]),
+            }
+        )
+        kwargs["cache_control_injection_points"].append({"location": "mutated"})
+        kwargs["extra_body"]["mutated"] = True
+        return {"choices": [{"message": {"content": '{"message":"Ok.","patch":null}'}}]}
+
+    async def mutating_vision(**kwargs):
+        seen_vision.append(
+            {
+                "points": list(kwargs["cache_control_injection_points"]),
+                "extra": dict(kwargs["extra_body"]),
+            }
+        )
+        kwargs["cache_control_injection_points"].append({"location": "mutated"})
+        kwargs["extra_body"]["mutated"] = True
+        return {"choices": [{"message": {"content": "Fine."}}]}
+
+    main = LiteLLMMainModel(
+        model="openai/test",
+        options={"extra_body": {"flag": True}},
+        cache_control_injection_points=[{"location": "message", "role": "system"}],
+        completion=mutating_main,
+    )
+    vision = LiteLLMVisionModel(
+        model="openai/vision",
+        options={"extra_body": {"flag": True}},
+        cache_control_injection_points=[{"location": "message", "role": "system"}],
+        completion=mutating_vision,
+    )
+    req = ModelRequest((Message(role="user", content="Hi"),), (), {"type": "object"})
+    vreq = VisualReviewRequest(images=(VisualReviewImage(RenderedArtifact(b"png")),), prompt="Check.")
+
+    asyncio.run(main.complete(req))
+    asyncio.run(main.complete(req))
+    asyncio.run(vision.review(vreq))
+    asyncio.run(vision.review(vreq))
+
+    assert seen_main[0] == seen_main[1]
+    assert seen_vision[0] == seen_vision[1]
+    assert "mutated" not in main.options["extra_body"]
+    assert "mutated" not in vision.options["extra_body"]
+
+    deep_json = '{"a":' * 1200 + "1" + "}" * 1200
+
+    async def deep_vision(**kwargs):
+        del kwargs
+        return {"choices": [{"message": {"content": deep_json}}]}
+
+    deep_vision_client = LiteLLMVisionModel(model="openai/vision", completion=deep_vision)
+    with pytest.raises(ModelProtocolError, match="did not match the requested JSON schema"):
+        asyncio.run(
+            deep_vision_client.review(
+                VisualReviewRequest(
+                    images=(VisualReviewImage(RenderedArtifact(b"png")),),
+                    prompt="Check.",
+                    response_schema={"type": "object"},
+                )
+            )
+        )

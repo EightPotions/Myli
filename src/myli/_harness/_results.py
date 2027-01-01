@@ -66,7 +66,7 @@ class ResultMixin:
             raise DesignValidationError("The final response was empty.")
         try:
             payload = strict_json_loads(content)
-        except (TypeError, ValueError) as exc:
+        except (TypeError, ValueError, RecursionError) as exc:
             raise DesignValidationError("The final response must be strict JSON.") from exc
         if not isinstance(payload, dict):
             raise DesignValidationError("The final response must be a JSON object.")

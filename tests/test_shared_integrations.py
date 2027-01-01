@@ -384,7 +384,7 @@ def test_responses_main_bounds_reasoning_cache_sorts_tools_and_enforces_strict_j
         asyncio.run(model.complete(ModelRequest((user,), tools, {"type": "object"})))
 
     assert [tool["name"] for tool in calls[0]["tools"]] == ["a_tool", "z_tool"]
-    assert list(model._reasoning_by_call_id) == ["call_2", "call_3"]
+    assert [call_id for _fp, call_id in model._reasoning_by_call_id] == ["call_2", "call_3"]
 
     with pytest.raises(ModelProtocolError, match="invalid JSON arguments"):
         asyncio.run(model.complete(ModelRequest((user,), tools, {"type": "object"})))
@@ -1095,3 +1095,63 @@ def test_visual_helpers_default_to_high_image_detail_and_allow_override() -> Non
             validate_result=lambda raw: raw,
             image_detail="ultra",  # type: ignore[arg-type]
         )
+
+
+def test_responses_main_isolates_reasoning_cache_across_runs_and_handles_deep_json() -> None:
+    calls: list[dict] = []
+    step = 0
+
+    async def create(**options):
+        nonlocal step
+        calls.append(options)
+        step += 1
+        if step == 1:
+            return SimpleNamespace(
+                output=[
+                    {"type": "reasoning", "id": "rs_a", "encrypted_content": "secret-run-a"},
+                    {"type": "function_call", "call_id": "call_1", "name": "ping", "arguments": "{}"},
+                ],
+                output_text="",
+                id="r1",
+                model="test",
+            )
+        if step == 2:
+            return SimpleNamespace(output=[], output_text='{"message":"Run B.","patch":null}', id="r2", model="test")
+        deep_args = '{"a":' * 1200 + "1" + "}" * 1200
+        return SimpleNamespace(
+            output=[{"type": "function_call", "call_id": "call_deep", "name": "ping", "arguments": deep_args}],
+            output_text="",
+            id="r3",
+            model="test",
+        )
+
+    model = OpenAIResponsesMainModel(
+        client=SimpleNamespace(responses=SimpleNamespace(create=create)),
+        model="test",
+        max_tokens=100,
+        reasoning_effort="low",
+    )
+    tool = ToolDefinition("ping", "Ping.", {"type": "object"})
+    run_a_user = Message(role="user", content="Run A secret design")
+    first = asyncio.run(model.complete(ModelRequest((run_a_user,), (tool,), {"type": "object"})))
+
+    # A separate run sharing the adapter and reusing call_1 must not receive Run A's encrypted reasoning.
+    run_b_user = Message(role="user", content="Run B unrelated design")
+    asyncio.run(
+        model.complete(
+            ModelRequest(
+                (
+                    run_b_user,
+                    Message(role="assistant", tool_calls=first.tool_calls),
+                    Message(role="tool", tool_call_id="call_1", content='{"ok":true}'),
+                ),
+                (tool,),
+                {"type": "object"},
+            )
+        )
+    )
+    assert not any(item.get("type") == "reasoning" for item in calls[1]["input"])
+
+    # Deeply nested JSON arguments raise ModelProtocolError instead of crashing with RecursionError.
+    with pytest.raises(ModelProtocolError, match="invalid JSON arguments"):
+        asyncio.run(model.complete(ModelRequest((run_b_user,), (tool,), {"type": "object"})))

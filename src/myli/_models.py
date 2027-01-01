@@ -8,7 +8,6 @@ from collections import OrderedDict
 from collections.abc import Awaitable, Callable, Iterator, Mapping, Sequence
 from contextlib import contextmanager
 from contextvars import ContextVar
-from functools import lru_cache
 from typing import Any, Literal
 
 from jsonschema import Draft202012Validator
@@ -267,7 +266,7 @@ class LiteLLMMainModel:
 
         run_fingerprint = _request_run_fingerprint(request.messages)
         call_kwargs: dict[str, Any] = {
-            **self.options,
+            **copy.deepcopy(self.options),
             "messages": _messages_to_backend(
                 request.messages,
                 native_multimodal_tool_results=self.native_multimodal_tool_results,
@@ -383,7 +382,7 @@ class LiteLLMVisionModel:
         user_content.append({"type": "text", "text": request.prompt})
 
         call_kwargs: dict[str, Any] = {
-            **self.options,
+            **copy.deepcopy(self.options),
             "messages": [
                 {
                     "role": "system",
@@ -429,7 +428,7 @@ class LiteLLMVisionModel:
             structured = dict(structured)
             Draft202012Validator(request.response_schema).validate(structured)
             validate_json_value(structured)
-        except (TypeError, ValueError, JsonSchemaValidationError) as exc:
+        except (TypeError, ValueError, RecursionError, JsonSchemaValidationError) as exc:
             raise ModelProtocolError("Vision model response did not match the requested JSON schema.") from exc
         return structured
 
@@ -724,11 +723,10 @@ def _tool_order(tool: Any) -> tuple[str, str, str]:
     return (tool.name, tool.description, canonical_json_dumps(tool.input_schema))
 
 
-@lru_cache(maxsize=256)
 def _stable_tool_content(content: str) -> str:
     try:
         return canonical_json_dumps(strict_json_loads(content))
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, RecursionError):
         return content
 
 
@@ -747,7 +745,7 @@ def _response_from_backend(response: Any) -> ModelResponse:
         if isinstance(raw_arguments, str):
             try:
                 arguments = strict_json_loads(raw_arguments)
-            except ValueError as exc:
+            except (ValueError, RecursionError) as exc:
                 raise ModelProtocolError(f"Model tool {name} returned invalid JSON arguments.") from exc
         elif isinstance(raw_arguments, Mapping):
             arguments = dict(raw_arguments)
@@ -757,7 +755,7 @@ def _response_from_backend(response: Any) -> ModelResponse:
             raise ModelProtocolError(f"Model tool {name} arguments must be a JSON object.")
         try:
             validate_json_value(arguments)
-        except (TypeError, ValueError) as exc:
+        except (TypeError, ValueError, RecursionError) as exc:
             raise ModelProtocolError(f"Model tool {name} arguments must contain valid JSON values.") from exc
         normalized_calls.append(ToolCall(id=call_id, name=name, arguments=arguments))
 

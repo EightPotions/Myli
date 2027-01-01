@@ -4904,6 +4904,23 @@ def test_default_model_context_policy_retains_high_severity_review_render_and_co
     assert result.message == "Verified."
 
 
+def test_deeply_nested_final_json_triggers_validation_retry_instead_of_recursion_error() -> None:
+    deep_payload = '{"a":' * 1200 + "1" + "}" * 1200
+    model = FakeMainAgent(
+        [
+            ModelResponse(content=deep_payload),
+            ModelResponse(content=json.dumps({"message": "Recovered.", "patch": None})),
+        ]
+    )
+    harness = Myli(main_model=model, design_spec=DESIGN_SPEC)
+
+    result = asyncio.run(harness.run(request="Check.", design=CURRENT_DESIGN))
+
+    assert result.message == "Recovered."
+    assert len(result.traces) == 2
+    assert "strict JSON" in result.traces[0].validation_failures[0]
+
+
 def test_delta_reference_and_structured_render_reviews_enrich_vision_context() -> None:
     class LayoutRenderer(FakeRenderer):
         async def render(self, design: dict[str, Any]) -> RenderedArtifact:

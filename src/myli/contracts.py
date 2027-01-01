@@ -1163,6 +1163,7 @@ class CandidateContext:
     capabilities: frozenset[str]
     approved_assets: tuple[Asset, ...]
     tool_outcomes: tuple[ToolOutcome, ...]
+    selected_render_ref: str | None = None
 
     @property
     def successful_tool_outcomes(self) -> tuple[ToolOutcome, ...]:
@@ -1357,6 +1358,7 @@ class RunResult(Generic[TDesign]):
     model_metadata: Mapping[str, Any] = field(default_factory=dict)
     model_calls: tuple[ModelCallTrace, ...] = ()
     usage: RunUsage = field(default_factory=RunUsage)
+    selected_render_ref: str | None = None
 
     @property
     def candidate(self) -> TDesign | None:

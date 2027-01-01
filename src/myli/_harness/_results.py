@@ -41,6 +41,7 @@ from ._types import (
     MEDIA_TYPE_PATTERN,
     RETRIEVE_EVIDENCE_TOOL_NAME,
     _CallExecution,
+    _RenderProposal,
     _RunState,
     _ToolBatchMetadata,
 )
@@ -56,6 +57,7 @@ class ResultMixin:
         TDesign | None,
         bool,
         tuple[Mapping[str, Any], ...] | None,
+        str | None,
     ]:
         if not isinstance(content, str) or not content.strip():
             raise DesignValidationError("The final response was empty.")
@@ -63,25 +65,55 @@ class ResultMixin:
             payload = strict_json_loads(content)
         except (TypeError, ValueError) as exc:
             raise DesignValidationError("The final response must be strict JSON.") from exc
-        if not isinstance(payload, dict) or set(payload) != {"message", "patch"}:
-            raise DesignValidationError("The final response must contain exactly message and patch.")
+        if not isinstance(payload, dict):
+            raise DesignValidationError("The final response must be a JSON object.")
+        keys = set(payload)
+        if self.renderer is None:
+            if keys != {"message", "patch"}:
+                raise DesignValidationError("The final response must contain exactly message and patch.")
+        elif not {"message", "patch"}.issubset(keys) or not keys.issubset({"message", "patch", "selected_render_ref"}):
+            raise DesignValidationError(
+                "The final response must contain message, patch, and optional selected_render_ref."
+            )
         try:
             message = _required_string(payload["message"], name="message")
         except (TypeError, ValueError) as exc:
             raise DesignValidationError(str(exc)) from exc
         raw_patch = payload["patch"]
-        if state.committed_render is not None:
-            return self._parse_committed_final_response(
+        raw_selected_ref = payload.get("selected_render_ref")
+        if raw_selected_ref is not None:
+            if not isinstance(raw_selected_ref, str) or not raw_selected_ref.strip():
+                raise DesignValidationError("selected_render_ref must be non-empty text or null.")
+            if not state.can_edit:
+                raise DesignValidationError("Editing is disabled; a render cannot be selected.")
+            proposal = state.render_proposals.get(raw_selected_ref)
+            if proposal is None:
+                raise DesignValidationError(
+                    "The selected_render_ref does not identify a successful render from this run."
+                )
+            if state.committed_render is not None and state.committed_render.render_ref != raw_selected_ref:
+                raise DesignValidationError("selected_render_ref conflicts with the committed render.")
+            return self._parse_selected_final_response(
                 message,
                 raw_patch,
+                proposal,
                 state,
+                label="committed" if state.committed_render is not None else "selected",
+            )
+        if state.committed_render is not None:
+            return self._parse_selected_final_response(
+                message,
+                raw_patch,
+                state.committed_render,
+                state,
+                label="committed",
             )
         if raw_patch is None:
             # A no-op final response is still a candidate decision. Run application
             # policies so they can enforce evidence-dependent workflow rules such as
             # requiring a successful changed render to be committed.
             self._validate_candidate(state.current_design, state, phase="final")
-            return message, None, False, None
+            return message, None, False, None, None
         if not state.can_edit:
             raise DesignValidationError("Editing is disabled; patch must be null.")
         try:
@@ -102,22 +134,23 @@ class ResultMixin:
             raise DesignValidationError(f"The proposed design is invalid: {exc}") from exc
         changed = candidate_canonical != state.current_document_canonical
         patch = tuple(copy.deepcopy(operation) for operation in raw_patch)
-        return message, candidate, changed, patch
+        return message, candidate, changed, patch, None
 
-    def _parse_committed_final_response(
+    def _parse_selected_final_response(
         self,
         message: str,
         raw_patch: Any,
+        proposal: _RenderProposal,
         state: _RunState[TDesign],
+        *,
+        label: Literal["committed", "selected"],
     ) -> tuple[
         str,
         TDesign,
         bool,
         tuple[Mapping[str, Any], ...],
+        str,
     ]:
-        committed = state.committed_render
-        if committed is None:  # pragma: no cover - guarded by the caller
-            raise RuntimeError("A committed render is required.")
         try:
             if raw_patch is not None:
                 if not state.can_edit:
@@ -128,18 +161,19 @@ class ResultMixin:
                 self._require_exact_candidate(patched, final_document)
                 final_canonical = _canonical_json(final_document)
                 self._check_document_size_canonical(final_canonical)
-                if final_canonical != committed.document_canonical:
+                if final_canonical != proposal.document_canonical:
                     raise DesignValidationError(
-                        "The final patch conflicts with the committed render; it must "
+                        f"The final patch conflicts with the {label} render; it must "
                         "produce a canonically identical document."
                     )
 
-            candidate = self.design_spec.validate_candidate(committed.document)
+            candidate = self.design_spec.validate_candidate(proposal.document)
             candidate_document, candidate_canonical = self._validate_candidate_and_serialize(
                 candidate,
-                committed.document,
+                proposal.document,
                 state,
                 phase="final",
+                selected_render_ref=proposal.render_ref or None,
             )
             self._check_document_size_canonical(candidate_canonical)
         except DesignValidationError:
@@ -147,11 +181,11 @@ class ResultMixin:
         except RunLimitExceeded:
             raise
         except Exception as exc:
-            raise DesignValidationError(f"The committed design is invalid: {exc}") from exc
+            raise DesignValidationError(f"The {label} design is invalid: {exc}") from exc
 
         changed = candidate_canonical != state.current_document_canonical
-        patch = tuple(copy.deepcopy(operation) for operation in committed.patch)
-        return message, candidate, changed, patch
+        patch = tuple(copy.deepcopy(operation) for operation in proposal.patch)
+        return message, candidate, changed, patch, proposal.render_ref
 
     def _apply_patch(self, document: Mapping[str, Any], patch: Any) -> Any:
         try:
@@ -176,6 +210,7 @@ class ResultMixin:
         *,
         phase: Literal["render", "final"],
         record_identical: bool = True,
+        selected_render_ref: str | None = None,
     ) -> None:
         context = CandidateContext(
             run_id=state.run_id,
@@ -184,6 +219,7 @@ class ResultMixin:
             capabilities=state.capabilities,
             approved_assets=tuple(state.assets.values()),
             tool_outcomes=copy.deepcopy(tuple(state.outcomes)),
+            selected_render_ref=selected_render_ref,
         )
         for policy in self.candidate_policies:
             try:
@@ -219,8 +255,15 @@ class ResultMixin:
         state: _RunState[TDesign],
         *,
         phase: Literal["render", "final"],
+        selected_render_ref: str | None = None,
     ) -> tuple[dict[str, Any], str]:
-        self._validate_candidate(candidate, state, phase=phase, record_identical=False)
+        self._validate_candidate(
+            candidate,
+            state,
+            phase=phase,
+            record_identical=False,
+            selected_render_ref=selected_render_ref,
+        )
         candidate_document = self.design_spec.serialize(candidate)
         if self.candidate_policies:
             self._require_exact_candidate(patched, candidate_document)

@@ -2715,8 +2715,11 @@ def test_patch_schemas_do_not_embed_the_complete_design_schema() -> None:
         "required": ["render_ref"],
         "additionalProperties": False,
     }
-    assert set(harness._output_schema["properties"]) == {"message", "patch"}
+    assert set(harness._output_schema["properties"]) == {"message", "patch", "selected_render_ref"}
     assert "$defs" not in harness._output_schema
+
+    no_renderer_harness = Myli(main_model=FakeMainAgent([]), design_spec=spec)
+    assert set(no_renderer_harness._output_schema["properties"]) == {"message", "patch"}
 
 
 def test_prompt_schema_is_model_only_while_full_schema_remains_authoritative() -> None:
@@ -4073,3 +4076,124 @@ def test_sub_call_reasoning_level_can_be_auto_chosen_by_agent_or_user_configured
     per_run_render_tool = next(tool for tool in per_run_model.requests[0].tools if tool.name == "render_design")
     assert "reasoning_level" not in per_run_render_tool.input_schema["properties"]
     assert vision_requests[0].reasoning_level == ReasoningLevel.FAST
+
+
+def test_final_response_selected_render_ref_eliminates_commit_render_round_trip() -> None:
+    patch = [{"op": "replace", "path": "/background", "value": "#123456"}]
+    seen_contexts: list[CandidateContext] = []
+
+    def record_policy(candidate: dict[str, Any], current: dict[str, Any], context: CandidateContext) -> None:
+        del candidate, current
+        seen_contexts.append(context)
+
+    model = FakeMainAgent(
+        [
+            ModelResponse(tool_calls=(ToolCall(id="r1", name="render_design", arguments={"patch": patch}),)),
+            ModelResponse(
+                content=json.dumps(
+                    {
+                        "message": "Selected render:1 directly.",
+                        "patch": None,
+                        "selected_render_ref": "render:1",
+                    }
+                )
+            ),
+        ]
+    )
+    renderer = FakeRenderer()
+    harness = Myli(
+        main_model=model,
+        vision_model=FakeVisionAgent(),
+        design_spec=DESIGN_SPEC,
+        renderer=renderer,
+        candidate_policies=[record_policy],
+    )
+
+    result = asyncio.run(harness.run(request="Use dark blue.", design=CURRENT_DESIGN, can_edit=True))
+
+    assert len(model.requests) == 2
+    assert len(renderer.designs) == 1
+    assert result.message == "Selected render:1 directly."
+    assert result.changed is True
+    assert result.design == {"background": "#123456", "elements": []}
+    assert result.patch == tuple(patch)
+    assert result.selected_render_ref == "render:1"
+    assert [outcome.tool_name for outcome in result.tool_outcomes] == ["render_design"]
+    assert seen_contexts[-1].phase == "final"
+    assert seen_contexts[-1].selected_render_ref == "render:1"
+
+
+def test_final_response_selected_render_ref_validates_edit_capability_existence_and_conflicts() -> None:
+    patch = [{"op": "replace", "path": "/background", "value": "#111111"}]
+
+    # Unknown selected_render_ref triggers validation retry.
+    model_unknown = FakeMainAgent(
+        [
+            ModelResponse(
+                content=json.dumps({"message": "Pick missing.", "patch": None, "selected_render_ref": "render:99"})
+            ),
+            ModelResponse(content=json.dumps({"message": "Fallback.", "patch": None})),
+        ]
+    )
+    harness_unknown = Myli(
+        main_model=model_unknown,
+        vision_model=FakeVisionAgent(),
+        design_spec=DESIGN_SPEC,
+        renderer=FakeRenderer(),
+    )
+    unknown_result = asyncio.run(harness_unknown.run(request="Check.", design=CURRENT_DESIGN, can_edit=True))
+    assert unknown_result.message == "Fallback."
+    assert "does not identify a successful render" in unknown_result.traces[0].validation_failures[0]
+
+    # Disallowed when editing is disabled.
+    model_readonly = FakeMainAgent(
+        [
+            ModelResponse(tool_calls=(ToolCall(id="r1", name="render_design", arguments={"patch": []}),)),
+            ModelResponse(
+                content=json.dumps({"message": "Select.", "patch": None, "selected_render_ref": "render:1"})
+            ),
+            ModelResponse(content=json.dumps({"message": "Readonly.", "patch": None})),
+        ]
+    )
+    harness_readonly = Myli(
+        main_model=model_readonly,
+        vision_model=FakeVisionAgent(),
+        design_spec=DESIGN_SPEC,
+        renderer=FakeRenderer(),
+    )
+    readonly_result = asyncio.run(harness_readonly.run(request="Inspect.", design=CURRENT_DESIGN, can_edit=False))
+    assert readonly_result.message == "Readonly."
+    assert "Editing is disabled" in readonly_result.traces[1].validation_failures[0]
+
+    # Conflicting final patch or conflicting committed render is rejected and retried.
+    model_conflict = FakeMainAgent(
+        [
+            ModelResponse(tool_calls=(ToolCall(id="r1", name="render_design", arguments={"patch": patch}),)),
+            ModelResponse(
+                tool_calls=(
+                    ToolCall(
+                        id="r2",
+                        name="render_design",
+                        arguments={"patch": [{"op": "replace", "path": "/background", "value": "#222222"}]},
+                    ),
+                )
+            ),
+            ModelResponse(tool_calls=(ToolCall(id="c1", name="commit_render", arguments={"render_ref": "render:1"}),)),
+            ModelResponse(
+                content=json.dumps({"message": "Mismatch.", "patch": None, "selected_render_ref": "render:2"})
+            ),
+            ModelResponse(
+                content=json.dumps({"message": "Matches.", "patch": None, "selected_render_ref": "render:1"})
+            ),
+        ]
+    )
+    harness_conflict = Myli(
+        main_model=model_conflict,
+        vision_model=FakeVisionAgent(),
+        design_spec=DESIGN_SPEC,
+        renderer=FakeRenderer(),
+    )
+    conflict_result = asyncio.run(harness_conflict.run(request="Edit.", design=CURRENT_DESIGN, can_edit=True))
+    assert conflict_result.selected_render_ref == "render:1"
+    assert conflict_result.design == {"background": "#111111", "elements": []}
+    assert "conflicts with the committed render" in conflict_result.traces[3].validation_failures[0]

@@ -45,8 +45,9 @@ class SchemaMixin:
                         "Optionally ask one or more open questions about the rendered images. "
                         "When supported by the renderer, page_numbers selects one or more "
                         "1-based pages to send as separate images in one visual review. "
-                        "A successful call returns a render_ref that commit_render can select "
-                        "without rendering again."
+                        "A successful call returns a render_ref that you can select directly "
+                        "via selected_render_ref in the final response (with patch null) or "
+                        "via commit_render without rendering again."
                     ),
                     input_schema={
                         "type": "object",
@@ -224,14 +225,19 @@ class SchemaMixin:
         }
 
     def _build_output_schema(self) -> dict[str, Any]:
+        properties: dict[str, Any] = {
+            "message": {"type": "string", "minLength": 1},
+            "patch": {
+                "anyOf": [self._json_patch_schema(), {"type": "null"}],
+            },
+        }
+        if self.renderer is not None:
+            properties["selected_render_ref"] = {
+                "anyOf": [{"type": "string", "minLength": 1}, {"type": "null"}],
+            }
         return {
             "type": "object",
-            "properties": {
-                "message": {"type": "string", "minLength": 1},
-                "patch": {
-                    "anyOf": [self._json_patch_schema(), {"type": "null"}],
-                },
-            },
+            "properties": properties,
             "required": ["message", "patch"],
             "additionalProperties": False,
         }

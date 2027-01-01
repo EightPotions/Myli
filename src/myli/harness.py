@@ -697,7 +697,7 @@ class Myli(
             )
             validation_started = time.perf_counter()
             try:
-                message, candidate, changed, patch = self._parse_final_response(
+                message, candidate, changed, patch, selected_render_ref = self._parse_final_response(
                     response.content,
                     state,
                 )
@@ -801,6 +801,7 @@ class Myli(
                 model_metadata=copy.deepcopy(dict(response.metadata)),
                 model_calls=self._ordered_model_calls(state),
                 usage=RunUsage.from_model_calls(self._ordered_model_calls(state)),
+                selected_render_ref=selected_render_ref,
             )
 
         raise RunLimitExceeded(f"The main model did not finish within {self.limits.max_model_steps} steps.")

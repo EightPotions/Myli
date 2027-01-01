@@ -294,6 +294,7 @@ class VisualToolsMixin:
             artifact=artifacts[0],
             artifacts=artifacts,
             page_numbers=page_numbers or (),
+            render_ref=render_ref,
         )
         return self._call_success(
             state,
@@ -354,6 +355,7 @@ class VisualToolsMixin:
             artifact=proposal.artifact,
             artifacts=proposal.artifacts,
             page_numbers=proposal.page_numbers,
+            render_ref=render_ref,
         )
         return self._call_success(
             state,

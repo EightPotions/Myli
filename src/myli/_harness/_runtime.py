@@ -441,9 +441,34 @@ class RuntimeMixin:
             source=source,
             pinned_indexes=pinned_indexes,
         )
-        if self._compact_render_context and prepared_messages != source:
+        if self._compact_render_context and self._has_compacted_render(source, prepared_messages, state):
             state.compacted_render_context = True
         return copy.deepcopy(prepared_messages)
+
+    @staticmethod
+    def _has_compacted_render(
+        source: Sequence[Message],
+        prepared: Sequence[Message],
+        state: _RunState[Any],
+    ) -> bool:
+        render_call_ids = {
+            outcome.call_id
+            for outcome in state.outcomes
+            if outcome.tool_name == "render_design" and outcome.succeeded and outcome.evidence_ref is not None
+        }
+        if not render_call_ids:
+            return False
+        source_tool_content = {
+            message.tool_call_id: message.content
+            for message in source
+            if message.role == "tool" and message.tool_call_id in render_call_ids
+        }
+        return any(
+            message.role == "tool"
+            and message.tool_call_id in source_tool_content
+            and message.content != source_tool_content[message.tool_call_id]
+            for message in prepared
+        )
 
     @classmethod
     def _validate_prepared_messages(

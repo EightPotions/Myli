@@ -630,3 +630,86 @@ def test_tool_context_review_images_traces_comparison_and_enforces_token_budget(
     )
     with pytest.raises(RunLimitExceeded, match="token budget"):
         asyncio.run(tight_harness.run(request="Compare.", design={}, input_artifacts=[ref_artifact]))
+
+
+def test_budget_policy_appends_at_tail_ignores_rejected_calls_and_does_not_fake_compaction() -> None:
+    tool_call = ToolCall(id="c1", name="render_design", arguments={"patch": []})
+    messages = (
+        Message(role="system", content="System"),
+        Message(role="user", content="Run"),
+        Message(role="assistant", tool_calls=(tool_call,)),
+        Message(role="tool", tool_call_id="c1", content='{"status":"rejected","error":"bad"}'),
+    )
+    rejected = ToolOutcome(
+        run_id="r",
+        call_id="c1",
+        tool_name="render_design",
+        arguments={"patch": []},
+        status="rejected",
+    )
+    context = ModelContext(
+        run_id="r",
+        request="Run",
+        step=1,
+        step_id="s1",
+        can_edit=True,
+        capabilities=frozenset(),
+        tool_outcomes=(rejected,),
+        pinned_message_indexes=(0, 1),
+    )
+    policy = ToolBudgetContextPolicy(call_limits={"render_design": 2})
+    prepared = policy.prepare(messages, context)
+
+    # Prefix before the appended status message stays byte-identical for prompt caching.
+    assert prepared[:4] == messages
+    assert len(prepared) == 5
+    assert "render_design: used 0 of 2; remaining 2." in (prepared[-1].content or "")
+    assert ToolBudgetContextPolicy().prepare(messages, context) == messages
+
+    requests: list[ModelRequest] = []
+
+    class CaptureMain:
+        async def complete(self, request: ModelRequest) -> ModelResponse:
+            requests.append(request)
+            return ModelResponse(content='{"message":"Done.","patch":null}')
+
+    async def render(design):
+        del design
+        return RenderedArtifact(b"png", "image/png")
+
+    async def review(request):
+        del request
+        return "Good."
+
+    spec = DesignSpec[dict](
+        name="poster",
+        schema={"type": "object"},
+        validator=lambda value: value,
+        serializer=lambda value: value,
+    )
+    harness = Myli(
+        design_spec=spec,
+        main_model=CaptureMain(),
+        vision_model=SimpleNamespace(review=review),
+        renderer=FunctionRenderer(render),
+        model_context_policy=ToolBudgetContextPolicy(call_limits={"render_design": 2}),
+    )
+    asyncio.run(harness.run(request="Inspect.", design={}))
+    assert "retrieve_evidence" not in {tool.name for tool in requests[0].tools}
+
+    stable_requests: list[ModelRequest] = []
+
+    class CaptureStableMain:
+        async def complete(self, request: ModelRequest) -> ModelResponse:
+            stable_requests.append(request)
+            return ModelResponse(content='{"message":"Done.","patch":null}')
+
+    stable_harness = Myli(
+        design_spec=spec,
+        main_model=CaptureStableMain(),
+        vision_model=SimpleNamespace(review=review),
+        renderer=FunctionRenderer(render),
+        stable_tool_definitions=True,
+    )
+    asyncio.run(stable_harness.run(request="Inspect.", design={}))
+    assert "retrieve_evidence" in {tool.name for tool in stable_requests[0].tools}

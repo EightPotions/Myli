@@ -160,6 +160,7 @@ class SchemaMixin:
             for definition in self._tool_definitions
             if (
                 definition.name != RETRIEVE_EVIDENCE_TOOL_NAME
+                or self.stable_tool_definitions
                 or state.compacted_render_context
                 or any(
                     outcome.evidence_ref is not None and outcome.tool_name != RENDER_TOOL_NAME

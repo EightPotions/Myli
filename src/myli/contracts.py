@@ -322,11 +322,15 @@ class DefaultModelContextPolicy:
     """
 
     compact_after_model_calls: int = 3
+    min_compacted_bytes: int = 0
 
     def __post_init__(self) -> None:
         value = self.compact_after_model_calls
         if isinstance(value, bool) or not isinstance(value, int) or value < 1:
             raise ValueError("compact_after_model_calls must be a positive integer.")
+        min_bytes = self.min_compacted_bytes
+        if isinstance(min_bytes, bool) or not isinstance(min_bytes, int) or min_bytes < 0:
+            raise ValueError("min_compacted_bytes must be a non-negative integer.")
 
     def prepare(
         self,
@@ -349,12 +353,28 @@ class DefaultModelContextPolicy:
         if len(render_outcomes) < 2:
             return source
 
+        committed_render_ref: str | None = None
+        for outcome in reversed(context.tool_outcomes):
+            if (
+                outcome.tool_name == "commit_render"
+                and outcome.succeeded
+                and isinstance(outcome.result, Mapping)
+                and isinstance(outcome.result.get("render_ref"), str)
+            ):
+                committed_render_ref = outcome.result["render_ref"]
+                break
+
         compacted: dict[str, tuple[str, str]] = {}
         for outcome in render_outcomes[:-1]:
+            render_ref = outcome.result["render_ref"]
+            if render_ref == committed_render_ref:
+                continue
             if _contains_unresolved_high_severity(outcome.result.get("visual_review")):
                 continue
+            if self.min_compacted_bytes > 0 and (outcome.result_size_bytes or 0) < self.min_compacted_bytes:
+                continue
             compacted[outcome.call_id] = (
-                outcome.result["render_ref"],
+                render_ref,
                 outcome.evidence_ref,
             )
         if not compacted:

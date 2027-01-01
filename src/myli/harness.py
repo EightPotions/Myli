@@ -118,6 +118,7 @@ class Myli(
         on_rendered_candidate: Callable[[TDesign, tuple[RenderedArtifact, ...], tuple[int, ...]], Awaitable[None]]
         | None = None,
         include_rendered_artifacts_in_main_context: bool = False,
+        stable_tool_definitions: bool = False,
         model_context_policy: ModelContextPolicy | None = None,
         trace_redactor: TraceRedactor | None = None,
         limits: HarnessLimits | None = None,
@@ -182,6 +183,9 @@ class Myli(
                 "include_rendered_artifacts_in_main_context requires both renderer and vision_model."
             )
         self.include_rendered_artifacts_in_main_context = include_rendered_artifacts_in_main_context
+        if not isinstance(stable_tool_definitions, bool):
+            raise ConfigurationError("stable_tool_definitions must be boolean.")
+        self.stable_tool_definitions = stable_tool_definitions
         self.model_context_policy = (
             DefaultModelContextPolicy() if model_context_policy is None else model_context_policy
         )

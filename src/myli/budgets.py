@@ -54,7 +54,9 @@ class ToolBudgetContextPolicy(DefaultModelContextPolicy):
     ) -> Sequence[Message]:
         prepared = tuple(DefaultModelContextPolicy.prepare(self, messages, context))
         calls_used = Counter(
-            outcome.tool_name for outcome in context.tool_outcomes if outcome.tool_name in self.call_limits
+            outcome.tool_name
+            for outcome in context.tool_outcomes
+            if outcome.tool_name in self.call_limits and outcome.status not in {"rejected", "deferred"}
         )
         lines = [
             f"- {name}: used {calls_used[name]} of {limit}; remaining {max(0, limit - calls_used[name])}."
@@ -73,6 +75,7 @@ class ToolBudgetContextPolicy(DefaultModelContextPolicy):
                     ),
                 )
                 for outcome in context.tool_outcomes
+                if outcome.status != "deferred"
             )
             most_repeated = max(repeated_calls.values(), default=0)
             limit = self.max_repeated_tool_calls
@@ -87,13 +90,12 @@ class ToolBudgetContextPolicy(DefaultModelContextPolicy):
                 f"- Successful tool-result payloads: used {used} of {limit} bytes; "
                 f"remaining {max(0, limit - used)} bytes."
             )
+        if not lines:
+            return prepared
         status = Message(
             role="user",
             content="Current tool-budget counters for this run:\n"
             + "\n".join(lines)
-            + "\nThe call counters include every completed tool attempt, so remaining values "
-            "are conservative planning ceilings. Do not exceed a remaining value of zero.\n",
+            + "\nDo not exceed a remaining value of zero.\n",
         )
-        run_prompt = messages[context.pinned_message_indexes[-1]]
-        run_prompt_index = prepared.index(run_prompt)
-        return (*prepared[: run_prompt_index + 1], status, *prepared[run_prompt_index + 1 :])
+        return (*prepared, status)

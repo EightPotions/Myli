@@ -347,178 +347,206 @@ class Myli(
 
         for step in range(self.limits.max_model_steps):
             step_id = f"{run_id}:{step}"
-            await self._emit(
-                on_event,
-                RunEvent(
-                    kind="model.started",
-                    run_id=run_id,
-                    step_id=step_id,
-                    step=step,
-                    message="Waiting for the main model.",
-                ),
-            )
-            model_started = time.perf_counter()
-            model_call_index = self._reserve_model_call(state)
-            captured_metadata: dict[str, Any] = {}
-            response: ModelResponse | None = None
-            try:
-                prepared_messages = self._prepare_model_messages(
-                    messages,
-                    state=state,
-                    step=step,
-                    step_id=step_id,
-                    run_prompt_index=run_prompt_index,
-                )
-                with _capture_model_metadata() as captured_metadata:
-                    response = await asyncio.wait_for(
-                        self.main_model.complete(
-                            ModelRequest(
-                                messages=prepared_messages,
-                                tools=self._tool_definitions_for(state),
-                                output_schema=copy.deepcopy(self._output_schema),
-                            )
-                        ),
-                        timeout=self.limits.model_timeout_seconds,
-                    )
-                if not isinstance(response, ModelResponse):
-                    raise ModelProtocolError("MainModel.complete must return ModelResponse.")
-                self._validate_model_response(response)
-                if response.tool_calls:
-                    self._validate_tool_calls(response.tool_calls)
-                    if state.call_ids.intersection(call.id for call in response.tool_calls):
-                        raise ModelProtocolError("Tool call IDs must be unique across the complete run.")
-            except asyncio.TimeoutError as exc:
-                elapsed = time.perf_counter() - model_started
-                self._record_model_call(
-                    state,
-                    index=model_call_index,
-                    step=step,
-                    step_id=step_id,
-                    purpose="main",
-                    client=self.main_model,
-                    metadata=captured_metadata,
-                    latency_seconds=elapsed,
-                    success=False,
-                    retry_count=main_retry_count,
-                )
-                await self._emit(
-                    on_event,
-                    RunEvent(
-                        kind="model.failed",
-                        run_id=run_id,
-                        step_id=step_id,
-                        step=step,
-                        message="The main model timed out.",
-                        elapsed_seconds=elapsed,
-                    ),
-                )
-                raise ProviderTimeoutError(
-                    f"The main model timed out after {self.limits.model_timeout_seconds:g} seconds."
-                ) from exc
-            except ModelProtocolError as exc:
-                model_response_failures.append(str(exc))
-                elapsed = time.perf_counter() - model_started
-                metadata = {
-                    **captured_metadata,
-                    **(dict(response.metadata) if isinstance(response, ModelResponse) else {}),
-                }
-                self._record_model_call(
-                    state,
-                    index=model_call_index,
-                    step=step,
-                    step_id=step_id,
-                    purpose="main",
-                    client=self.main_model,
-                    metadata=metadata,
-                    latency_seconds=elapsed,
-                    success=False,
-                    retry_count=main_retry_count,
-                )
-                await self._emit(
-                    on_event,
-                    RunEvent(
-                        kind="model.failed",
-                        run_id=run_id,
-                        step_id=step_id,
-                        step=step,
-                        message="The main model returned an invalid response.",
-                        elapsed_seconds=elapsed,
-                    ),
-                )
-                if model_response_retries >= self.limits.max_model_response_retries:
-                    raise ModelProtocolError("The main model exhausted the model-response retry budget.") from exc
-                model_response_retries += 1
-                main_retry_count = 1
-                failure_history = "\n".join(
-                    f"{index}. {_concise(failure)}" for index, failure in enumerate(model_response_failures, start=1)
-                )
-                messages.append(
-                    Message(
-                        role="user",
-                        content=(
-                            "The previous model response violated the response protocol. "
-                            "Correct it and try again. Protocol failures from this retry "
-                            f"sequence, oldest first:\n{failure_history}\n"
-                            "Return tool-call arguments as strict JSON objects with "
-                            "double-quoted property names."
-                        ),
-                    )
-                )
-                continue
-            except Exception as exc:
-                elapsed = time.perf_counter() - model_started
-                self._record_model_call(
-                    state,
-                    index=model_call_index,
-                    step=step,
-                    step_id=step_id,
-                    purpose="main",
-                    client=self.main_model,
-                    metadata=captured_metadata,
-                    latency_seconds=elapsed,
-                    success=False,
-                    retry_count=main_retry_count,
-                )
-                await self._emit(
-                    on_event,
-                    RunEvent(
-                        kind="model.failed",
-                        run_id=run_id,
-                        step_id=step_id,
-                        step=step,
-                        message="The main model request failed.",
-                        elapsed_seconds=elapsed,
-                    ),
-                )
-                if isinstance(exc, MyliError):
-                    raise
-                raise ProviderError("The main model request failed.") from exc
-            model_response_retries = 0
-            model_response_failures.clear()
-            model_latency = time.perf_counter() - model_started
-            self._record_model_call(
-                state,
-                index=model_call_index,
+            prepared_messages = self._prepare_model_messages(
+                messages,
+                state=state,
                 step=step,
                 step_id=step_id,
-                purpose="main",
-                client=self.main_model,
-                metadata={**captured_metadata, **dict(response.metadata)},
-                latency_seconds=model_latency,
-                success=True,
-                retry_count=main_retry_count,
+                run_prompt_index=run_prompt_index,
             )
-            await self._emit(
-                on_event,
-                RunEvent(
-                    kind="model.completed",
-                    run_id=run_id,
-                    step_id=step_id,
+            step_tools = self._tool_definitions_for(state)
+            provider_attempt = 0
+            protocol_retry = False
+            response: ModelResponse | None = None
+            model_latency = 0.0
+            while True:
+                await self._emit(
+                    on_event,
+                    RunEvent(
+                        kind="model.started",
+                        run_id=run_id,
+                        step_id=step_id,
+                        step=step,
+                        message="Waiting for the main model.",
+                    ),
+                )
+                model_started = time.perf_counter()
+                model_call_index = self._reserve_model_call(state)
+                captured_metadata: dict[str, Any] = {}
+                attempt_retry_count = 1 if provider_attempt > 0 else main_retry_count
+                try:
+                    with _capture_model_metadata() as captured_metadata:
+                        response = await asyncio.wait_for(
+                            self.main_model.complete(
+                                ModelRequest(
+                                    messages=prepared_messages,
+                                    tools=step_tools,
+                                    output_schema=copy.deepcopy(self._output_schema),
+                                )
+                            ),
+                            timeout=self.limits.model_timeout_seconds,
+                        )
+                    if not isinstance(response, ModelResponse):
+                        raise ModelProtocolError("MainModel.complete must return ModelResponse.")
+                    self._validate_model_response(response)
+                    if response.tool_calls:
+                        self._validate_tool_calls(response.tool_calls)
+                        if state.call_ids.intersection(call.id for call in response.tool_calls):
+                            raise ModelProtocolError("Tool call IDs must be unique across the complete run.")
+                except asyncio.TimeoutError as exc:
+                    elapsed = time.perf_counter() - model_started
+                    self._record_model_call(
+                        state,
+                        index=model_call_index,
+                        step=step,
+                        step_id=step_id,
+                        purpose="main",
+                        client=self.main_model,
+                        metadata=captured_metadata,
+                        latency_seconds=elapsed,
+                        success=False,
+                        retry_count=attempt_retry_count,
+                    )
+                    await self._emit(
+                        on_event,
+                        RunEvent(
+                            kind="model.failed",
+                            run_id=run_id,
+                            step_id=step_id,
+                            step=step,
+                            message="The main model timed out.",
+                            elapsed_seconds=elapsed,
+                        ),
+                    )
+                    delay = self._provider_retry_delay(state, provider_attempt)
+                    if delay is not None:
+                        if delay > 0:
+                            await asyncio.sleep(delay)
+                        provider_attempt += 1
+                        continue
+                    raise ProviderTimeoutError(
+                        f"The main model timed out after {self.limits.model_timeout_seconds:g} seconds."
+                    ) from exc
+                except ModelProtocolError as exc:
+                    model_response_failures.append(str(exc))
+                    elapsed = time.perf_counter() - model_started
+                    metadata = {
+                        **captured_metadata,
+                        **(dict(response.metadata) if isinstance(response, ModelResponse) else {}),
+                    }
+                    self._record_model_call(
+                        state,
+                        index=model_call_index,
+                        step=step,
+                        step_id=step_id,
+                        purpose="main",
+                        client=self.main_model,
+                        metadata=metadata,
+                        latency_seconds=elapsed,
+                        success=False,
+                        retry_count=attempt_retry_count,
+                    )
+                    await self._emit(
+                        on_event,
+                        RunEvent(
+                            kind="model.failed",
+                            run_id=run_id,
+                            step_id=step_id,
+                            step=step,
+                            message="The main model returned an invalid response.",
+                            elapsed_seconds=elapsed,
+                        ),
+                    )
+                    if model_response_retries >= self.limits.max_model_response_retries:
+                        raise ModelProtocolError("The main model exhausted the model-response retry budget.") from exc
+                    model_response_retries += 1
+                    main_retry_count = 1
+                    failure_history = "\n".join(
+                        f"{index}. {_concise(failure)}"
+                        for index, failure in enumerate(model_response_failures, start=1)
+                    )
+                    messages.append(
+                        Message(
+                            role="user",
+                            content=(
+                                "The previous model response violated the response protocol. "
+                                "Correct it and try again. Protocol failures from this retry "
+                                f"sequence, oldest first:\n{failure_history}\n"
+                                "Return tool-call arguments as strict JSON objects with "
+                                "double-quoted property names."
+                            ),
+                        )
+                    )
+                    protocol_retry = True
+                    break
+                except Exception as exc:
+                    elapsed = time.perf_counter() - model_started
+                    self._record_model_call(
+                        state,
+                        index=model_call_index,
+                        step=step,
+                        step_id=step_id,
+                        purpose="main",
+                        client=self.main_model,
+                        metadata=captured_metadata,
+                        latency_seconds=elapsed,
+                        success=False,
+                        retry_count=attempt_retry_count,
+                    )
+                    await self._emit(
+                        on_event,
+                        RunEvent(
+                            kind="model.failed",
+                            run_id=run_id,
+                            step_id=step_id,
+                            step=step,
+                            message="The main model request failed.",
+                            elapsed_seconds=elapsed,
+                        ),
+                    )
+                    delay = (
+                        self._provider_retry_delay(state, provider_attempt)
+                        if self._is_retryable_provider_error(exc)
+                        else None
+                    )
+                    if delay is not None:
+                        if delay > 0:
+                            await asyncio.sleep(delay)
+                        provider_attempt += 1
+                        continue
+                    if isinstance(exc, MyliError):
+                        raise
+                    raise ProviderError("The main model request failed.") from exc
+                model_response_retries = 0
+                model_response_failures.clear()
+                model_latency = time.perf_counter() - model_started
+                self._record_model_call(
+                    state,
+                    index=model_call_index,
                     step=step,
-                    message="The main model responded.",
-                    elapsed_seconds=model_latency,
-                ),
-            )
+                    step_id=step_id,
+                    purpose="main",
+                    client=self.main_model,
+                    metadata={**captured_metadata, **dict(response.metadata)},
+                    latency_seconds=model_latency,
+                    success=True,
+                    retry_count=attempt_retry_count,
+                )
+                await self._emit(
+                    on_event,
+                    RunEvent(
+                        kind="model.completed",
+                        run_id=run_id,
+                        step_id=step_id,
+                        step=step,
+                        message="The main model responded.",
+                        elapsed_seconds=model_latency,
+                    ),
+                )
+                break
+            if protocol_retry:
+                continue
+            assert response is not None
 
             if response.tool_calls:
                 validation_failures.clear()

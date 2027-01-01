@@ -30,6 +30,9 @@ from myli import (
     ModelRequest,
     ModelResponse,
     Myli,
+    ProviderConnectionError,
+    ProviderError,
+    ProviderRateLimitError,
     RenderedArtifact,
     RunLimitExceeded,
     ToolCall,
@@ -3588,3 +3591,119 @@ def test_deferred_tool_call_can_be_retried_under_max_repeated_tool_calls() -> No
     assert result.message == "Done."
     assert [outcome.status for outcome in result.tool_outcomes] == ["deferred", "succeeded"]
     assert len(tool.calls) == 1
+
+
+def test_transient_provider_errors_retry_without_burning_model_steps() -> None:
+    model = FakeMainAgent(
+        [
+            ProviderRateLimitError("rate limited"),
+            ProviderConnectionError("connection reset"),
+            ModelResponse(
+                content=json.dumps({"message": "Recovered.", "patch": None}),
+                metadata={"usage": {"input_tokens": 20, "output_tokens": 5}},
+            ),
+        ]
+    )
+    harness = Myli(
+        main_model=model,
+        design_spec=DESIGN_SPEC,
+        limits=HarnessLimits(
+            max_model_steps=1,
+            max_provider_retries=2,
+            provider_retry_base_delay_seconds=0.0,
+            provider_retry_max_delay_seconds=0.0,
+        ),
+    )
+
+    result = asyncio.run(harness.run(request="Inspect.", design=CURRENT_DESIGN))
+
+    assert result.message == "Recovered."
+    assert len(model.requests) == 3
+    assert [call.success for call in result.model_calls] == [False, False, True]
+    assert [call.retry_count for call in result.model_calls] == [0, 1, 1]
+    assert result.usage.failed_requests == 2
+    assert result.usage.retry_count == 2
+
+
+def test_non_retryable_provider_error_fails_immediately_even_with_provider_retries() -> None:
+    model = FakeMainAgent(
+        [
+            ProviderError("bad request"),
+            ModelResponse(content=json.dumps({"message": "Should not run.", "patch": None})),
+        ]
+    )
+    harness = Myli(
+        main_model=model,
+        design_spec=DESIGN_SPEC,
+        limits=HarnessLimits(
+            max_provider_retries=3,
+            provider_retry_base_delay_seconds=0.0,
+            provider_retry_max_delay_seconds=0.0,
+        ),
+    )
+
+    with pytest.raises(ProviderError, match="bad request"):
+        asyncio.run(harness.run(request="Inspect.", design=CURRENT_DESIGN))
+
+    assert len(model.requests) == 1
+
+
+def test_vision_model_retries_transient_provider_errors_and_callback_times_out() -> None:
+    vision_attempts = 0
+
+    class FlakyVision:
+        async def review(self, request: VisualReviewRequest) -> str:
+            nonlocal vision_attempts
+            del request
+            vision_attempts += 1
+            if vision_attempts == 1:
+                raise ProviderRateLimitError("vision 429")
+            return "Sharp and balanced."
+
+    model = FakeMainAgent(
+        [
+            ModelResponse(tool_calls=(ToolCall(id="r1", name="render_design", arguments={"patch": []}),)),
+            ModelResponse(content=json.dumps({"message": "Done.", "patch": None})),
+        ]
+    )
+    harness = Myli(
+        main_model=model,
+        vision_model=FlakyVision(),
+        design_spec=DESIGN_SPEC,
+        renderer=FakeRenderer(),
+        limits=HarnessLimits(
+            max_renders=1,
+            max_provider_retries=1,
+            provider_retry_base_delay_seconds=0.0,
+            provider_retry_max_delay_seconds=0.0,
+        ),
+    )
+
+    result = asyncio.run(harness.run(request="Render once.", design=CURRENT_DESIGN))
+
+    assert result.message == "Done."
+    assert vision_attempts == 2
+    vision_calls = [call for call in result.model_calls if call.purpose == "render_review"]
+    assert [call.success for call in vision_calls] == [False, True]
+    assert [call.retry_count for call in vision_calls] == [0, 1]
+
+    async def slow_callback(candidate, artifacts, page_numbers) -> None:
+        del candidate, artifacts, page_numbers
+        await asyncio.sleep(5)
+
+    timeout_model = FakeMainAgent(
+        [
+            ModelResponse(tool_calls=(ToolCall(id="r1", name="render_design", arguments={"patch": []}),)),
+            ModelResponse(content=json.dumps({"message": "Timed out.", "patch": None})),
+        ]
+    )
+    timeout_harness = Myli(
+        main_model=timeout_model,
+        vision_model=FakeVisionAgent(),
+        design_spec=DESIGN_SPEC,
+        renderer=FakeRenderer(),
+        on_rendered_candidate=slow_callback,
+        limits=HarnessLimits(rendered_candidate_callback_timeout_seconds=0.01),
+    )
+    timeout_result = asyncio.run(timeout_harness.run(request="Render.", design=CURRENT_DESIGN))
+    assert timeout_result.tool_outcomes[0].status == "timed_out"

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import math
 import re
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
@@ -60,6 +61,9 @@ class HarnessLimits:
     max_model_steps: int = 12
     max_model_response_retries: int = 1
     max_validation_retries: int = 1
+    max_provider_retries: int = 0
+    provider_retry_base_delay_seconds: float = 0.5
+    provider_retry_max_delay_seconds: float = 10.0
     max_renders: int = 3
     max_searches_per_provider: int = 3
     max_search_results: int = 8
@@ -87,6 +91,7 @@ class HarnessLimits:
     search_timeout_seconds: float = 30.0
     asset_load_timeout_seconds: float = 30.0
     input_artifact_load_timeout_seconds: float = 30.0
+    rendered_candidate_callback_timeout_seconds: float = 30.0
     max_vision_questions: int = 8
     max_vision_question_chars: int = 1_000
 
@@ -112,10 +117,18 @@ class HarnessLimits:
             value = getattr(self, name)
             if isinstance(value, bool) or not isinstance(value, int) or value < 1:
                 raise ValueError(f"{name} must be a positive integer.")
-        for name in ("max_model_response_retries", "max_validation_retries"):
+        for name in ("max_model_response_retries", "max_validation_retries", "max_provider_retries"):
             value = getattr(self, name)
             if isinstance(value, bool) or not isinstance(value, int) or value < 0:
                 raise ValueError(f"{name} must be a non-negative integer.")
+        for name in ("provider_retry_base_delay_seconds", "provider_retry_max_delay_seconds"):
+            value = getattr(self, name)
+            if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value) or value < 0:
+                raise ValueError(f"{name} must be finite and non-negative.")
+        if self.provider_retry_max_delay_seconds < self.provider_retry_base_delay_seconds:
+            raise ValueError(
+                "provider_retry_max_delay_seconds must be greater than or equal to provider_retry_base_delay_seconds."
+            )
         for name in ("max_history_messages", "max_history_bytes"):
             value = getattr(self, name)
             if value is not None and (isinstance(value, bool) or not isinstance(value, int) or value < 0):
@@ -143,6 +156,7 @@ class HarnessLimits:
             "search_timeout_seconds",
             "asset_load_timeout_seconds",
             "input_artifact_load_timeout_seconds",
+            "rendered_candidate_callback_timeout_seconds",
         ):
             _validate_timeout(getattr(self, name), name=name)
         if self.total_run_timeout_seconds is not None:

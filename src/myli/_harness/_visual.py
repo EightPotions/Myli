@@ -175,7 +175,10 @@ class VisualToolsMixin:
             for artifact in artifacts:
                 self._validate_artifact(artifact)
             if self.on_rendered_candidate is not None:
-                await self.on_rendered_candidate(copy.deepcopy(candidate), artifacts, page_numbers or ())
+                await asyncio.wait_for(
+                    self.on_rendered_candidate(copy.deepcopy(candidate), artifacts, page_numbers or ()),
+                    timeout=self.limits.rendered_candidate_callback_timeout_seconds,
+                )
             review_prompt = self._render_prompt(state, candidate, questions)
             if page_numbers is not None:
                 review_prompt += "\nRendered page numbers: " + ", ".join(map(str, page_numbers)) + "."

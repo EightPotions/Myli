@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import copy
 import inspect
+import random
 import time
 from collections.abc import Mapping, Sequence
 from typing import Any
@@ -31,6 +32,8 @@ from ..contracts import (
 from ..errors import (
     ConfigurationError,
     ModelProtocolError,
+    ProviderConnectionError,
+    ProviderRateLimitError,
     RunLimitExceeded,
 )
 from ._helpers import (
@@ -113,6 +116,23 @@ class RuntimeMixin:
         if handler is not None:
             await handler(trace)
 
+    @staticmethod
+    def _is_retryable_provider_error(exc: BaseException) -> bool:
+        return isinstance(exc, (ProviderRateLimitError, ProviderConnectionError, asyncio.TimeoutError))
+
+    def _provider_retry_delay(self, state: _RunState[Any], attempt: int) -> float | None:
+        if attempt >= self.limits.max_provider_retries:
+            return None
+        base = self.limits.provider_retry_base_delay_seconds
+        maximum = self.limits.provider_retry_max_delay_seconds
+        delay = 0.0 if base == 0.0 else min(maximum, base * (2**attempt)) * (0.5 + 0.5 * random.random())
+        total_timeout = self.limits.total_run_timeout_seconds
+        if total_timeout is not None:
+            remaining = total_timeout - (time.perf_counter() - state.started_at)
+            if remaining <= 0 or delay >= remaining:
+                return None
+        return delay
+
     async def _review_with_trace(
         self,
         request: VisualReviewRequest,
@@ -136,21 +156,44 @@ class RuntimeMixin:
         else:
             raise ConfigurationError("vision_model must implement async review() or be callable.")
 
-        index = self._reserve_model_call(state)
-        started = time.perf_counter()
-        captured_metadata: dict[str, Any] = {}
-        retry_count = state.vision_retry_pending.get(request.purpose, 0)
-        try:
-            with _capture_model_metadata() as captured_metadata:
-                review = await asyncio.wait_for(
-                    invoke(request),
-                    timeout=self.limits.vision_timeout_seconds,
+        attempt = 0
+        while True:
+            index = self._reserve_model_call(state)
+            started = time.perf_counter()
+            captured_metadata: dict[str, Any] = {}
+            retry_count = 1 if attempt > 0 else state.vision_retry_pending.get(request.purpose, 0)
+            try:
+                with _capture_model_metadata() as captured_metadata:
+                    review = await asyncio.wait_for(
+                        invoke(request),
+                        timeout=self.limits.vision_timeout_seconds,
+                    )
+                metadata = getattr(review, "metadata", None)
+                if isinstance(metadata, Mapping):
+                    captured_metadata.update(metadata)
+                validated = _validated_vision_review(review)
+            except BaseException as exc:
+                self._record_model_call(
+                    state,
+                    index=index,
+                    step=context.model_step,
+                    step_id=context.model_step_id or "",
+                    purpose=request.purpose,
+                    client=client,
+                    metadata=captured_metadata,
+                    latency_seconds=time.perf_counter() - started,
+                    success=False,
+                    retry_count=retry_count,
                 )
-            metadata = getattr(review, "metadata", None)
-            if isinstance(metadata, Mapping):
-                captured_metadata.update(metadata)
-            validated = _validated_vision_review(review)
-        except BaseException as exc:
+                if not isinstance(exc, asyncio.CancelledError):
+                    state.vision_retry_pending[request.purpose] = 1
+                delay = self._provider_retry_delay(state, attempt) if self._is_retryable_provider_error(exc) else None
+                if delay is not None:
+                    if delay > 0:
+                        await asyncio.sleep(delay)
+                    attempt += 1
+                    continue
+                raise
             self._record_model_call(
                 state,
                 index=index,
@@ -160,26 +203,11 @@ class RuntimeMixin:
                 client=client,
                 metadata=captured_metadata,
                 latency_seconds=time.perf_counter() - started,
-                success=False,
+                success=True,
                 retry_count=retry_count,
             )
-            if not isinstance(exc, asyncio.CancelledError):
-                state.vision_retry_pending[request.purpose] = 1
-            raise
-        self._record_model_call(
-            state,
-            index=index,
-            step=context.model_step,
-            step_id=context.model_step_id or "",
-            purpose=request.purpose,
-            client=client,
-            metadata=captured_metadata,
-            latency_seconds=time.perf_counter() - started,
-            success=True,
-            retry_count=retry_count,
-        )
-        state.vision_retry_pending[request.purpose] = 0
-        return validated
+            state.vision_retry_pending[request.purpose] = 0
+            return validated
 
     def _reserve_model_call(self, state: _RunState[Any]) -> int:
         limit = self.limits.max_total_provider_tokens

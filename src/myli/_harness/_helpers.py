@@ -8,9 +8,12 @@ import re
 from collections.abc import Mapping, Sequence
 from typing import Any
 
-from .._json import canonical_json_dumps, canonical_json_value, validate_json_value
+from jsonschema import Draft202012Validator
+from jsonschema.exceptions import ValidationError as JsonSchemaValidationError
+
+from .._json import canonical_json_dumps, canonical_json_value, strict_json_loads, validate_json_value
 from ..contracts import Asset, FailureMode, ReasoningLevel, ReasoningSetting
-from ..errors import ConfigurationError, ToolExecutionError
+from ..errors import ConfigurationError, ModelProtocolError, ToolExecutionError
 
 
 def _validate_timeout(value: Any, *, name: str) -> None:
@@ -27,7 +30,27 @@ def _required_string(value: Any, *, name: str) -> str:
     return stripped
 
 
-def _validated_vision_review(value: Any) -> str | dict[str, Any]:
+def _validated_vision_review(
+    value: Any,
+    *,
+    response_schema: Mapping[str, Any] | None = None,
+) -> str | dict[str, Any]:
+    if response_schema is not None:
+        try:
+            if isinstance(value, str):
+                parsed = strict_json_loads(_required_string(value, name="vision review"))
+            elif isinstance(value, Mapping):
+                parsed = copy.deepcopy(dict(value))
+            else:
+                raise TypeError("Structured vision output must be a JSON object.")
+            if not isinstance(parsed, Mapping):
+                raise TypeError("Structured vision output must be a JSON object.")
+            structured = dict(parsed)
+            Draft202012Validator(response_schema).validate(structured)
+            validate_json_value(structured)
+        except (TypeError, ValueError, RecursionError, JsonSchemaValidationError) as exc:
+            raise ModelProtocolError("Vision model response did not match the requested JSON schema.") from exc
+        return structured
     if isinstance(value, str):
         return _required_string(value, name="vision review")
     if not isinstance(value, Mapping):

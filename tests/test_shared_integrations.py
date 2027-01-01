@@ -1,9 +1,11 @@
 import asyncio
+import json
 from types import SimpleNamespace
 
 import pytest
 
 from myli import (
+    DEFAULT_VISUAL_REVIEW_SCHEMA,
     DesignSpec,
     FailureMode,
     FunctionRenderer,
@@ -880,3 +882,121 @@ def test_responses_adapters_and_visual_helpers_support_per_request_reasoning_lev
         )
     )
     assert comp_requests[-1].reasoning_level == ReasoningLevel.DEEP
+
+
+def test_myli_enforces_render_review_schema_for_responses_and_custom_vision_models() -> None:
+    vision_prompts: list[str] = []
+    valid_review_1 = {
+        "summary": "Low contrast title.",
+        "ready_to_commit": False,
+        "findings": [
+            {
+                "id": "f1",
+                "severity": "high",
+                "category": "contrast",
+                "target": "/title",
+                "region": None,
+                "issue": "Title blends into background.",
+                "suggested_fix": "Darken background.",
+                "resolved": False,
+            }
+        ],
+        "answers": [],
+    }
+    valid_review_2 = {
+        "summary": "Fixed.",
+        "ready_to_commit": True,
+        "findings": [],
+        "answers": [],
+    }
+    vision_outputs = iter(
+        [
+            json.dumps(valid_review_1),
+            '{"summary":"Missing required fields"}',
+            json.dumps(valid_review_2),
+        ]
+    )
+
+    async def vision_create(**options):
+        user_content = options["input"][-1]["content"]
+        vision_prompts.append(user_content[-1]["text"])
+        return SimpleNamespace(id="v", model="gpt-vision", output_text=next(vision_outputs))
+
+    class StubMain:
+        def __init__(self, responses):
+            self._responses = iter(responses)
+
+        async def complete(self, request):
+            del request
+            return next(self._responses)
+
+    async def render(design):
+        del design
+        return RenderedArtifact(b"png", "image/png")
+
+    spec = DesignSpec[dict](
+        name="poster",
+        schema={"type": "object"},
+        validator=lambda value: value,
+        serializer=lambda value: value,
+    )
+    harness = Myli(
+        design_spec=spec,
+        main_model=StubMain(
+            [
+                ModelResponse(tool_calls=(ToolCall(id="r1", name="render_design", arguments={"patch": []}),)),
+                ModelResponse(
+                    tool_calls=(
+                        ToolCall(id="rev1", name="review_render", arguments={"render_ref": "render:1"}),
+                        ToolCall(id="rev_bad", name="review_render", arguments={"render_ref": "render:1"}),
+                    )
+                ),
+                ModelResponse(
+                    tool_calls=(
+                        ToolCall(
+                            id="r2",
+                            name="render_design",
+                            arguments={
+                                "base_render_ref": "render:1",
+                                "patch": [{"op": "add", "path": "/bg", "value": "#000"}],
+                            },
+                        ),
+                    )
+                ),
+                ModelResponse(
+                    tool_calls=(
+                        ToolCall(
+                            id="rev2",
+                            name="review_render",
+                            arguments={"render_ref": "render:2", "compare_with_render_ref": "render:1"},
+                        ),
+                    )
+                ),
+                ModelResponse(content='{"message":"Done.","patch":null,"selected_render_ref":"render:2"}'),
+            ]
+        ),
+        vision_model=OpenAIResponsesVisionModel(
+            client=SimpleNamespace(responses=SimpleNamespace(create=vision_create)),
+            model="gpt-vision",
+            max_tokens=200,
+        ),
+        renderer=FunctionRenderer(render),
+        render_review_schema=DEFAULT_VISUAL_REVIEW_SCHEMA,
+    )
+
+    result = asyncio.run(harness.run(request="Fix contrast.", design={}, can_edit=True))
+
+    # First review parsed JSON string into a validated dict.
+    rev1_outcome = next(o for o in result.tool_outcomes if o.call_id == "rev1")
+    assert rev1_outcome.succeeded
+    assert rev1_outcome.result["visual_review"] == valid_review_1
+
+    # Second review returned invalid schema -> failed tool call and failed ModelCallTrace.
+    rev_bad_outcome = next(o for o in result.tool_outcomes if o.call_id == "rev_bad")
+    assert rev_bad_outcome.status == "failed"
+    vision_traces = [c for c in result.model_calls if c.purpose == "render_review"]
+    assert [c.success for c in vision_traces] == [True, False, True]
+
+    # Third review extracted structured unresolved findings from the parsed dict of render:1.
+    assert "Unresolved findings from the previous render review" in vision_prompts[2]
+    assert "Title blends into background." in vision_prompts[2]

@@ -179,7 +179,10 @@ class RuntimeMixin:
                 metadata = getattr(review, "metadata", None)
                 if isinstance(metadata, Mapping):
                     captured_metadata.update(metadata)
-                validated = _validated_vision_review(review)
+                validated = _validated_vision_review(
+                    review,
+                    response_schema=request.response_schema,
+                )
             except BaseException as exc:
                 self._record_model_call(
                     state,

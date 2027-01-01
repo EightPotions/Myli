@@ -48,6 +48,8 @@ from .contracts import (
     DesignSpec,
     EventHandler,
     FailureMode,
+    ImageCropper,
+    ImageCropperFunction,
     ImageDetail,
     ImageMessagePart,
     InputArtifact,
@@ -126,6 +128,8 @@ class Myli(
         auto_review_renders: bool = False,
         include_rendered_artifacts_in_main_context: bool | None = None,
         rendered_artifact_detail: ImageDetail = "high",
+        enable_view_artifact: bool | None = None,
+        image_cropper: ImageCropper | ImageCropperFunction | None = None,
         stable_tool_definitions: bool = False,
         model_context_policy: ModelContextPolicy | None = None,
         reasoning_level: ReasoningLevel | str | None = None,
@@ -174,6 +178,7 @@ class Myli(
         self.vision_model = resolved_vision
         self.design_spec = design_spec
         self.renderer = renderer
+        self.image_cropper = image_cropper
         self.limits = limits or HarnessLimits()
         self.instructions = _optional_string(instructions, name="instructions")
         self.main_prompt = _required_string(main_prompt, name="main_prompt")
@@ -199,6 +204,9 @@ class Myli(
         if rendered_artifact_detail not in {"auto", "low", "high", "original"}:
             raise ConfigurationError("rendered_artifact_detail must be auto, low, high, or original.")
         self.rendered_artifact_detail: ImageDetail = rendered_artifact_detail
+        if enable_view_artifact is not None and not isinstance(enable_view_artifact, bool):
+            raise ConfigurationError("enable_view_artifact must be boolean or None.")
+        self.enable_view_artifact = enable_view_artifact
         if not isinstance(stable_tool_definitions, bool):
             raise ConfigurationError("stable_tool_definitions must be boolean.")
         self.stable_tool_definitions = stable_tool_definitions
@@ -226,6 +234,10 @@ class Myli(
             )
             and self.renderer is not None
         )
+        self._compact_visual_context = isinstance(
+            self.model_context_policy,
+            DefaultModelContextPolicy,
+        ) and (self.renderer is not None or self.enable_view_artifact is not False)
         self.trace_redactor = trace_redactor
         self.parallel_tool_calls = bool(parallel_tool_calls)
         self.middleware = tuple(middleware)

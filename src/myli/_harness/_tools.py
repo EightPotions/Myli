@@ -38,6 +38,7 @@ from ._types import (
     RENDER_TOOL_NAME,
     RETRIEVE_EVIDENCE_TOOL_NAME,
     REVIEW_RENDER_TOOL_NAME,
+    VIEW_ARTIFACT_TOOL_NAME,
     _CallExecution,
     _RunState,
     _ToolBatchMetadata,
@@ -238,8 +239,10 @@ class ToolExecutionMixin:
             return self._commit_render(call, state, failure_mode)
         if call.name == INSPECT_ASSET_TOOL_NAME and self._search_providers and self.vision_model is not None:
             return await self._inspect_asset(call, state, failure_mode, context)
+        if call.name == VIEW_ARTIFACT_TOOL_NAME and self._view_artifact_available(state):
+            return await self._view_artifact(call, state, failure_mode)
         if call.name == RETRIEVE_EVIDENCE_TOOL_NAME and (
-            self._compact_render_context or any(config.model_view is not None for config in self._tools.values())
+            self._compact_visual_context or any(config.model_view is not None for config in self._tools.values())
         ):
             return self._retrieve_evidence(call, state, failure_mode)
         provider = self._search_providers.get(call.name)

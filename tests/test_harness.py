@@ -15,6 +15,7 @@ from myli import (
     Asset,
     CandidateContext,
     ConfigurationError,
+    CropRegion,
     DefaultModelContextPolicy,
     DefaultReasoningPolicy,
     Defer,
@@ -335,7 +336,12 @@ def test_agent_can_return_advice_without_editing() -> None:
     assert result.design is None
     assert result.changed is False
     assert result.patch is None
-    assert [tool.name for tool in model.requests[0].tools] == ["render_design", "review_render", "commit_render"]
+    assert [tool.name for tool in model.requests[0].tools] == [
+        "render_design",
+        "review_render",
+        "commit_render",
+        "view_artifact",
+    ]
     assert model.requests[0].output_schema["required"] == ["message", "patch"]
 
 
@@ -2435,6 +2441,7 @@ def test_multiple_asset_search_tools_and_preview_inspection_share_approved_asset
         "search_assets_icons",
         "search_assets_stock",
         "inspect_asset",
+        "view_artifact",
     ]
     assert [call.purpose for call in result.model_calls] == [
         "main",
@@ -2511,6 +2518,7 @@ def test_asset_search_supports_non_image_assets_and_visual_previews() -> None:
         "commit_render",
         "search_assets_library",
         "inspect_asset",
+        "view_artifact",
     ]
     search_result = result.traces[0].tool_outcomes[0].result
     assert [item["kind"] for item in search_result["assets"]] == ["font", "palette"]
@@ -4277,7 +4285,7 @@ def test_renderer_without_vision_model_previews_and_selects_with_zero_vision_cal
 
     result = asyncio.run(harness.run(request="Preview and apply.", design=CURRENT_DESIGN, can_edit=True))
 
-    assert [tool.name for tool in model.requests[0].tools] == ["render_design", "commit_render"]
+    assert [tool.name for tool in model.requests[0].tools] == ["render_design", "commit_render", "view_artifact"]
     assert result.tool_outcomes[0].result == {"render_ref": "render:1", "changed": True, "reviewed": False}
     assert result.design == {"background": "#abcdef", "elements": []}
     assert result.selected_render_ref == "render:1"
@@ -4343,7 +4351,12 @@ def test_auto_review_renders_false_separates_render_design_from_review_render() 
 
     result = asyncio.run(harness.run(request="Preview then review.", design=CURRENT_DESIGN, can_edit=True))
 
-    assert [tool.name for tool in model.requests[0].tools] == ["render_design", "review_render", "commit_render"]
+    assert [tool.name for tool in model.requests[0].tools] == [
+        "render_design",
+        "review_render",
+        "commit_render",
+        "view_artifact",
+    ]
     assert len(renderer.designs) == 2
     assert len(vision_requests) == 1
     assert vision_requests[0].reasoning_level == ReasoningLevel.DEEP
@@ -4410,7 +4423,7 @@ def test_render_design_review_false_opt_out_exposes_review_render_on_demand() ->
 
     result = asyncio.run(harness.run(request="Preview first.", design=CURRENT_DESIGN, can_edit=True))
 
-    assert [tool.name for tool in model.requests[0].tools] == ["render_design", "commit_render"]
+    assert [tool.name for tool in model.requests[0].tools] == ["render_design", "commit_render", "view_artifact"]
     assert "review_render" in {tool.name for tool in model.requests[1].tools}
     assert result.tool_outcomes[0].status == "rejected"
     assert "when review is false" in (result.tool_outcomes[0].message or "")
@@ -4483,3 +4496,232 @@ def test_direct_sight_configuration_validation() -> None:
             renderer=FakeRenderer(),
             rendered_artifact_detail="ultra",  # type: ignore[arg-type]
         )
+
+    with pytest.raises(ValueError, match="x \\+ width"):
+        CropRegion(x=0.8, y=0.0, width=0.5, height=0.5)
+
+
+def test_view_artifact_inspects_renders_pages_inputs_assets_and_crops() -> None:
+    class PageRenderer(FakeRenderer):
+        async def render_pages(
+            self, design: dict[str, Any], page_numbers: tuple[int, ...]
+        ) -> tuple[RenderedArtifact, ...]:
+            del design
+            return tuple(
+                RenderedArtifact(f"page-{n}".encode(), "image/png", {"width": 800, "height": 600})
+                for n in page_numbers
+            )
+
+    preview_loads = 0
+
+    async def load_asset_preview() -> RenderedArtifact:
+        nonlocal preview_loads
+        preview_loads += 1
+        return RenderedArtifact(b"asset-preview-bytes", "image/png", {"width": 400, "height": 200})
+
+    crop_calls: list[tuple[bytes, CropRegion]] = []
+
+    async def crop_image(artifact: RenderedArtifact, region: CropRegion) -> RenderedArtifact:
+        crop_calls.append((artifact.data, region))
+        return RenderedArtifact(b"cropped-bytes", "image/png", {"width": 200, "height": 150})
+
+    photo = Asset(id="photo-1", uri="asset://photo-1", kind="photo", preview_loader=load_asset_preview)
+    library = FakeSearch("library", [photo])
+
+    def view_all_sources(request: ModelRequest) -> ModelResponse:
+        ref = searched_asset_ref(request, source="library", asset_id="photo-1")
+        return ModelResponse(
+            tool_calls=(
+                ToolCall(id="v-invalid", name="view_artifact", arguments={}),
+                ToolCall(
+                    id="v-bad-crop",
+                    name="view_artifact",
+                    arguments={
+                        "render_ref": "render:1",
+                        "crop": {"x": 0.1, "y": 0.1, "width": 0.2, "height": 0.2},
+                    },
+                ),
+                ToolCall(
+                    id="v-render-crop",
+                    name="view_artifact",
+                    arguments={
+                        "render_ref": "render:1",
+                        "page_number": 2,
+                        "detail": "original",
+                        "crop": {"x": 0.25, "y": 0.0, "width": 0.5, "height": 0.5},
+                    },
+                ),
+                ToolCall(
+                    id="v-input",
+                    name="view_artifact",
+                    arguments={"input_artifact_id": "hidden-ref", "detail": "low"},
+                ),
+                ToolCall(
+                    id="v-asset",
+                    name="view_artifact",
+                    arguments={"asset_ref": ref},
+                ),
+                ToolCall(
+                    id="v-over-budget",
+                    name="view_artifact",
+                    arguments={"asset_ref": ref},
+                ),
+            )
+        )
+
+    def verify_viewed_messages(request: ModelRequest) -> ModelResponse:
+        tool_messages = {msg.tool_call_id: msg for msg in request.messages if msg.role == "tool"}
+        crop_msg = tool_messages["v-render-crop"]
+        assert isinstance(crop_msg.content, tuple)
+        crop_img = next(part for part in crop_msg.content if isinstance(part, ImageMessagePart))
+        assert crop_img.artifact.data == b"cropped-bytes"
+        assert crop_img.detail == "original"
+        assert "crop x=0.25" in crop_img.label
+
+        input_img = next(
+            part
+            for part in tool_messages["v-input"].content
+            if isinstance(part, ImageMessagePart)  # type: ignore[union-attr]
+        )
+        assert input_img.artifact.data == b"hidden-input-bytes"
+        assert input_img.detail == "low"
+
+        asset_img = next(
+            part
+            for part in tool_messages["v-asset"].content
+            if isinstance(part, ImageMessagePart)  # type: ignore[union-attr]
+        )
+        assert asset_img.artifact.data == b"asset-preview-bytes"
+        assert asset_img.detail == "high"
+        return ModelResponse(content=json.dumps({"message": "All inspected.", "patch": None}))
+
+    model = FakeMainAgent(
+        [
+            ModelResponse(
+                tool_calls=(
+                    ToolCall(id="r1", name="render_design", arguments={"patch": [], "page_numbers": [1, 2]}),
+                    ToolCall(id="s1", name="search_assets_library", arguments={"query": "photo"}),
+                )
+            ),
+            view_all_sources,
+            verify_viewed_messages,
+        ]
+    )
+    harness = Myli(
+        main_model=model,
+        design_spec=DESIGN_SPEC,
+        renderer=PageRenderer(),
+        asset_search_providers=[library],
+        image_cropper=crop_image,
+        limits=HarnessLimits(max_artifact_views=3),
+    )
+
+    result = asyncio.run(
+        harness.run(
+            request="Inspect everything closely.",
+            design=CURRENT_DESIGN,
+            input_artifacts=(
+                InputArtifact(
+                    id="hidden-ref",
+                    artifact=RenderedArtifact(b"hidden-input-bytes", "image/png", {"width": 100, "height": 50}),
+                    include_in_main_context=False,
+                ),
+            ),
+        )
+    )
+
+    assert result.message == "All inspected."
+    assert preview_loads == 1
+    assert crop_calls == [(b"page-2", CropRegion(x=0.25, y=0.0, width=0.5, height=0.5))]
+    outcomes = {o.call_id: o for o in result.tool_outcomes}
+    assert outcomes["v-invalid"].status == "rejected"
+    assert outcomes["v-bad-crop"].status == "rejected"
+    assert outcomes["v-render-crop"].succeeded
+    assert outcomes["v-render-crop"].result["dimensions"] == {"width": 200, "height": 150}
+    assert outcomes["v-input"].succeeded
+    assert outcomes["v-asset"].succeeded
+    assert outcomes["v-over-budget"].status == "rejected"
+    assert "budget is exhausted" in (outcomes["v-over-budget"].message or "")
+    trace_json = json.dumps([trace.to_dict() for trace in result.traces])
+    assert "cropped-bytes" not in trace_json
+    assert "asset-preview-bytes" not in trace_json
+
+    disabled_model = FakeMainAgent(
+        [
+            ModelResponse(
+                tool_calls=(ToolCall(id="v-disabled", name="view_artifact", arguments={"input_artifact_id": "a"}),)
+            ),
+            ModelResponse(content=json.dumps({"message": "Unavailable.", "patch": None})),
+        ]
+    )
+    disabled_harness = Myli(
+        main_model=disabled_model,
+        design_spec=DESIGN_SPEC,
+        enable_view_artifact=False,
+    )
+    disabled_result = asyncio.run(
+        disabled_harness.run(
+            request="Check.",
+            design=CURRENT_DESIGN,
+            input_artifacts=(
+                InputArtifact(
+                    id="a",
+                    artifact=RenderedArtifact(b"bytes", "image/png"),
+                    include_in_main_context=False,
+                ),
+            ),
+        )
+    )
+    assert "view_artifact" not in {tool.name for tool in disabled_model.requests[0].tools}
+    assert disabled_result.tool_outcomes[0].status == "rejected"
+
+
+def test_default_model_context_policy_compacts_superseded_view_artifact_calls() -> None:
+    def verify_compaction(request: ModelRequest) -> ModelResponse:
+        tool_results = {
+            msg.tool_call_id: tool_message_json(msg.content)
+            for msg in request.messages
+            if msg.role == "tool" and msg.tool_call_id is not None
+        }
+        assert tool_results["v1"]["status"] == "superseded"
+        assert tool_results["v1"]["tool"] == "view_artifact"
+        assert tool_results["v2"]["status"] == "superseded"
+        assert tool_results["v3"]["input_artifact_id"] == "a3"
+        tool_image_labels = [
+            part.label
+            for msg in request.messages
+            if msg.role == "tool" and isinstance(msg.content, tuple)
+            for part in msg.content
+            if isinstance(part, ImageMessagePart)
+        ]
+        assert tool_image_labels == ["Input artifact: a3"]
+        assert "retrieve_evidence" in {tool.name for tool in request.tools}
+        return ModelResponse(content=json.dumps({"message": "Compacted.", "patch": None}))
+
+    model = FakeMainAgent(
+        [
+            ModelResponse(
+                tool_calls=(ToolCall(id="v1", name="view_artifact", arguments={"input_artifact_id": "a1"}),)
+            ),
+            ModelResponse(
+                tool_calls=(ToolCall(id="v2", name="view_artifact", arguments={"input_artifact_id": "a2"}),)
+            ),
+            ModelResponse(
+                tool_calls=(ToolCall(id="v3", name="view_artifact", arguments={"input_artifact_id": "a3"}),)
+            ),
+            verify_compaction,
+        ]
+    )
+    harness = Myli(main_model=model, design_spec=DESIGN_SPEC)
+    inputs = tuple(
+        InputArtifact(
+            id=f"a{i}",
+            artifact=RenderedArtifact(f"img-{i}".encode(), "image/png"),
+            include_in_main_context=False,
+        )
+        for i in range(1, 4)
+    )
+    result = asyncio.run(
+        harness.run(request="Inspect inputs one by one.", design=CURRENT_DESIGN, input_artifacts=inputs)
+    )
+    assert result.message == "Compacted."

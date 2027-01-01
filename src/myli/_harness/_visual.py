@@ -12,11 +12,14 @@ from .._json import canonical_json_dumps, validate_json_value
 from ..contracts import (
     Asset,
     AssetSearchProvider,
+    CropRegion,
     FailureMode,
+    ImageDetail,
     ImageMessagePart,
     MessageContent,
     ReasoningLevel,
     ReasoningSetting,
+    RenderedArtifact,
     TDesign,
     TextMessagePart,
     ToolCall,
@@ -765,24 +768,6 @@ class VisualToolsMixin:
                 cause=exc,
             )
         reference = call.arguments["asset_ref"]
-        if not isinstance(reference, str) or reference not in state.assets:
-            return self._call_error(
-                state,
-                call,
-                failure_mode,
-                status="rejected",
-                message="The asset reference must come from this run.",
-            )
-        asset = state.assets[reference]
-        artifact = state.preview_cache.get(reference)
-        if artifact is None and asset.preview is None and asset.preview_loader is None:
-            return self._call_error(
-                state,
-                call,
-                failure_mode,
-                status="rejected",
-                message="This asset has no inspectable preview.",
-            )
         if state.inspection_calls >= self.limits.max_asset_inspections:
             return self._call_error(
                 state,
@@ -791,51 +776,10 @@ class VisualToolsMixin:
                 status="rejected",
                 message="The asset inspection budget is exhausted.",
             )
-        if artifact is None:
-            lock = state.preview_locks.setdefault(reference, asyncio.Lock())
-            async with lock:
-                artifact = state.preview_cache.get(reference)
-                if artifact is None:
-                    if asset.preview is not None:
-                        artifact = asset.preview
-                    else:
-                        try:
-                            artifact = await asyncio.wait_for(
-                                asset.preview_loader(),  # type: ignore[misc]
-                                timeout=self.limits.asset_load_timeout_seconds,
-                            )
-                        except asyncio.TimeoutError as exc:
-                            return self._call_error(
-                                state,
-                                call,
-                                failure_mode,
-                                status="timed_out",
-                                message="Asset preview loading timed out.",
-                                cause=exc,
-                            )
-                        except asyncio.CancelledError:
-                            raise
-                        except Exception as exc:
-                            return self._call_error(
-                                state,
-                                call,
-                                failure_mode,
-                                status="failed",
-                                message="Asset preview loading failed.",
-                                cause=exc,
-                            )
-                    try:
-                        self._validate_artifact(artifact)
-                    except Exception as exc:
-                        return self._call_error(
-                            state,
-                            call,
-                            failure_mode,
-                            status="failed",
-                            message=f"The loaded asset preview is invalid: {exc}",
-                            cause=exc,
-                        )
-                    state.preview_cache[reference] = artifact
+        loaded = await self._load_asset_preview(reference, state, call, failure_mode)
+        if isinstance(loaded, _CallExecution):
+            return loaded
+        asset, artifact = loaded
         if state.inspection_calls >= self.limits.max_asset_inspections:
             return self._call_error(
                 state,
@@ -889,3 +833,372 @@ class VisualToolsMixin:
             failure_mode,
             {"asset_ref": reference, "visual_review": review},
         )
+
+    async def _load_asset_preview(
+        self,
+        reference: Any,
+        state: _RunState[TDesign],
+        call: ToolCall,
+        failure_mode: FailureMode,
+    ) -> tuple[Asset, RenderedArtifact] | _CallExecution:
+        if not isinstance(reference, str) or reference not in state.assets:
+            return self._call_error(
+                state,
+                call,
+                failure_mode,
+                status="rejected",
+                message="The asset reference must come from this run.",
+            )
+        asset = state.assets[reference]
+        artifact = state.preview_cache.get(reference)
+        if artifact is None and asset.preview is None and asset.preview_loader is None:
+            return self._call_error(
+                state,
+                call,
+                failure_mode,
+                status="rejected",
+                message="This asset has no inspectable preview.",
+            )
+        if artifact is None:
+            lock = state.preview_locks.setdefault(reference, asyncio.Lock())
+            async with lock:
+                artifact = state.preview_cache.get(reference)
+                if artifact is None:
+                    if asset.preview is not None:
+                        artifact = asset.preview
+                    else:
+                        try:
+                            artifact = await asyncio.wait_for(
+                                asset.preview_loader(),  # type: ignore[misc]
+                                timeout=self.limits.asset_load_timeout_seconds,
+                            )
+                        except asyncio.TimeoutError as exc:
+                            return self._call_error(
+                                state,
+                                call,
+                                failure_mode,
+                                status="timed_out",
+                                message="Asset preview loading timed out.",
+                                cause=exc,
+                            )
+                        except asyncio.CancelledError:
+                            raise
+                        except Exception as exc:
+                            return self._call_error(
+                                state,
+                                call,
+                                failure_mode,
+                                status="failed",
+                                message="Asset preview loading failed.",
+                                cause=exc,
+                            )
+                    try:
+                        self._validate_artifact(artifact)
+                    except Exception as exc:
+                        return self._call_error(
+                            state,
+                            call,
+                            failure_mode,
+                            status="failed",
+                            message=f"The loaded asset preview is invalid: {exc}",
+                            cause=exc,
+                        )
+                    state.preview_cache[reference] = artifact
+        return asset, artifact
+
+    async def _view_artifact(
+        self,
+        call: ToolCall,
+        state: _RunState[TDesign],
+        failure_mode: FailureMode,
+    ) -> _CallExecution:
+        argument_names = set(call.arguments)
+        allowed = {"render_ref", "page_number", "input_artifact_id", "asset_ref", "detail"}
+        if self.image_cropper is not None:
+            allowed.add("crop")
+        if not argument_names.issubset(allowed):
+            if "crop" in argument_names and self.image_cropper is None:
+                return self._call_error(
+                    state,
+                    call,
+                    failure_mode,
+                    status="rejected",
+                    message="view_artifact crop requires an image_cropper to be configured.",
+                )
+            return self._call_error(
+                state,
+                call,
+                failure_mode,
+                status="rejected",
+                message=(
+                    "view_artifact accepts exactly one of render_ref, input_artifact_id, or asset_ref, "
+                    "plus optional page_number, detail" + (", and crop." if self.image_cropper is not None else ".")
+                ),
+            )
+        selectors = [name for name in ("render_ref", "input_artifact_id", "asset_ref") if name in argument_names]
+        if len(selectors) != 1:
+            return self._call_error(
+                state,
+                call,
+                failure_mode,
+                status="rejected",
+                message="view_artifact requires exactly one of render_ref, input_artifact_id, or asset_ref.",
+            )
+        selector = selectors[0]
+        if "page_number" in argument_names and selector != "render_ref":
+            return self._call_error(
+                state,
+                call,
+                failure_mode,
+                status="rejected",
+                message="view_artifact page_number can only be used with render_ref.",
+            )
+
+        raw_detail = call.arguments.get("detail", "high")
+        if not isinstance(raw_detail, str) or raw_detail not in {"auto", "low", "high", "original"}:
+            return self._call_error(
+                state,
+                call,
+                failure_mode,
+                status="rejected",
+                message="view_artifact detail must be auto, low, high, or original.",
+            )
+        detail: ImageDetail = raw_detail  # type: ignore[assignment]
+
+        crop_region: CropRegion | None = None
+        if "crop" in argument_names:
+            raw_crop = call.arguments["crop"]
+            if not isinstance(raw_crop, Mapping) or set(raw_crop) != {"x", "y", "width", "height"}:
+                return self._call_error(
+                    state,
+                    call,
+                    failure_mode,
+                    status="rejected",
+                    message="view_artifact crop must be an object with x, y, width, and height.",
+                )
+            try:
+                crop_region = CropRegion(
+                    x=raw_crop["x"],
+                    y=raw_crop["y"],
+                    width=raw_crop["width"],
+                    height=raw_crop["height"],
+                )
+            except (TypeError, ValueError) as exc:
+                return self._call_error(
+                    state,
+                    call,
+                    failure_mode,
+                    status="rejected",
+                    message=f"Invalid crop region: {exc}",
+                    cause=exc,
+                )
+
+        if state.artifact_view_calls >= self.limits.max_artifact_views:
+            return self._call_error(
+                state,
+                call,
+                failure_mode,
+                status="rejected",
+                message="The artifact view budget is exhausted.",
+            )
+
+        target_items: list[tuple[RenderedArtifact, str]] = []
+        payload: dict[str, Any] = {"detail": detail}
+        if selector == "render_ref":
+            render_ref = call.arguments["render_ref"]
+            if not isinstance(render_ref, str) or not render_ref:
+                return self._call_error(
+                    state,
+                    call,
+                    failure_mode,
+                    status="rejected",
+                    message="view_artifact render_ref must be non-empty text.",
+                )
+            proposal = state.render_proposals.get(render_ref)
+            if proposal is None:
+                return self._call_error(
+                    state,
+                    call,
+                    failure_mode,
+                    status="rejected",
+                    message="The render_ref does not identify a successful render from this run.",
+                )
+            payload["source"] = "render"
+            payload["render_ref"] = render_ref
+            artifacts = proposal.artifacts or (proposal.artifact,)
+            if proposal.page_numbers:
+                page_map = dict(zip(proposal.page_numbers, artifacts, strict=True))
+                if "page_number" in argument_names:
+                    page_number = call.arguments["page_number"]
+                    if type(page_number) is not int or page_number not in page_map:
+                        return self._call_error(
+                            state,
+                            call,
+                            failure_mode,
+                            status="rejected",
+                            message="page_number must identify a rendered page in this render.",
+                        )
+                    payload["page_number"] = page_number
+                    target_items.append(
+                        (page_map[page_number], f"Rendered candidate: {render_ref}, page {page_number}")
+                    )
+                else:
+                    if crop_region is not None and len(artifacts) > 1:
+                        return self._call_error(
+                            state,
+                            call,
+                            failure_mode,
+                            status="rejected",
+                            message="page_number is required when cropping a multi-page render.",
+                        )
+                    payload["page_numbers"] = list(proposal.page_numbers)
+                    for page_number, artifact in zip(proposal.page_numbers, artifacts, strict=True):
+                        target_items.append((artifact, f"Rendered candidate: {render_ref}, page {page_number}"))
+            else:
+                if "page_number" in argument_names:
+                    return self._call_error(
+                        state,
+                        call,
+                        failure_mode,
+                        status="rejected",
+                        message="page_number is available only for page renders.",
+                    )
+                target_items.append((proposal.artifact, f"Rendered candidate: {render_ref}"))
+        elif selector == "input_artifact_id":
+            artifact_id = call.arguments["input_artifact_id"]
+            if not isinstance(artifact_id, str) or artifact_id not in state.input_artifacts:
+                return self._call_error(
+                    state,
+                    call,
+                    failure_mode,
+                    status="rejected",
+                    message="The input_artifact_id must identify a registered input artifact from this run.",
+                )
+            try:
+                artifact = await self._load_input_artifact(state, artifact_id)
+            except TimeoutError as exc:
+                return self._call_error(
+                    state,
+                    call,
+                    failure_mode,
+                    status="timed_out",
+                    message="Input artifact loading timed out.",
+                    cause=exc,
+                )
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:
+                return self._call_error(
+                    state,
+                    call,
+                    failure_mode,
+                    status="failed",
+                    message="Input artifact loading failed.",
+                    cause=exc,
+                )
+            payload["source"] = "input_artifact"
+            payload["input_artifact_id"] = artifact_id
+            target_items.append((artifact, f"Input artifact: {artifact_id}"))
+        else:
+            asset_ref = call.arguments["asset_ref"]
+            loaded = await self._load_asset_preview(asset_ref, state, call, failure_mode)
+            if isinstance(loaded, _CallExecution):
+                return loaded
+            _asset, artifact = loaded
+            payload["source"] = "asset"
+            payload["asset_ref"] = asset_ref
+            target_items.append((artifact, f"Asset preview: {asset_ref}"))
+
+        if crop_region is not None:
+            source_artifact, source_label = target_items[0]
+            try:
+                cropped = await self._crop_artifact(source_artifact, crop_region)
+            except asyncio.TimeoutError as exc:
+                return self._call_error(
+                    state,
+                    call,
+                    failure_mode,
+                    status="timed_out",
+                    message="Image cropping timed out.",
+                    cause=exc,
+                )
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:
+                return self._call_error(
+                    state,
+                    call,
+                    failure_mode,
+                    status="failed",
+                    message="Image cropping failed.",
+                    cause=exc,
+                )
+            crop_dict = crop_region.to_dict()
+            payload["crop"] = crop_dict
+            target_items = [
+                (
+                    cropped,
+                    (
+                        f"{source_label} (crop x={crop_region.x:g}, y={crop_region.y:g}, "
+                        f"w={crop_region.width:g}, h={crop_region.height:g})"
+                    ),
+                )
+            ]
+
+        if state.artifact_view_calls >= self.limits.max_artifact_views:
+            return self._call_error(
+                state,
+                call,
+                failure_mode,
+                status="rejected",
+                message="The artifact view budget is exhausted.",
+            )
+        state.artifact_view_calls += 1
+
+        if len(target_items) == 1:
+            artifact = target_items[0][0]
+            payload["media_type"] = artifact.media_type
+            payload["dimensions"] = {
+                "width": artifact.metadata.get("width"),
+                "height": artifact.metadata.get("height"),
+            }
+        else:
+            payload["images"] = [
+                {
+                    "label": label,
+                    "media_type": artifact.media_type,
+                    "dimensions": {
+                        "width": artifact.metadata.get("width"),
+                        "height": artifact.metadata.get("height"),
+                    },
+                }
+                for artifact, label in target_items
+            ]
+
+        model_content: MessageContent = (
+            TextMessagePart(canonical_json_dumps(payload)),
+            *(ImageMessagePart(artifact=artifact, label=label, detail=detail) for artifact, label in target_items),
+        )
+        return self._call_success(
+            state,
+            call,
+            failure_mode,
+            payload,
+            retain_context_evidence=self._compact_visual_context,
+            model_content=model_content,
+        )
+
+    async def _crop_artifact(
+        self,
+        artifact: RenderedArtifact,
+        region: CropRegion,
+    ) -> RenderedArtifact:
+        cropper = self.image_cropper
+        crop_fn = getattr(cropper, "crop", None)
+        invoke = crop_fn if callable(crop_fn) else cropper
+        cropped = await asyncio.wait_for(
+            invoke(artifact, region),  # type: ignore[misc]
+            timeout=self.limits.crop_timeout_seconds,
+        )
+        self._validate_artifact(cropped)
+        return cropped

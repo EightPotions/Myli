@@ -441,6 +441,12 @@ class RuntimeMixin:
             raise ConfigurationError("vision_model must implement async review().")
         if self.renderer is not None and not callable(getattr(self.renderer, "render", None)):
             raise ConfigurationError("renderer must implement async render().")
+        if (
+            self.image_cropper is not None
+            and not callable(self.image_cropper)
+            and not callable(getattr(self.image_cropper, "crop", None))
+        ):
+            raise ConfigurationError("image_cropper must be callable or implement async crop().")
         for middleware in self.middleware:
             if not callable(getattr(middleware, "before_call", None)) or not callable(
                 getattr(middleware, "after_call", None)
@@ -539,7 +545,7 @@ class RuntimeMixin:
             source=source,
             pinned_indexes=pinned_indexes,
         )
-        if self._compact_render_context and self._has_compacted_render(source, prepared_messages, state):
+        if self._compact_visual_context and self._has_compacted_render(source, prepared_messages, state):
             state.compacted_render_context = True
         return tuple(self._isolate_message(message) for message in prepared_messages)
 
@@ -578,7 +584,7 @@ class RuntimeMixin:
         render_call_ids = {
             outcome.call_id
             for outcome in state.outcomes
-            if outcome.tool_name in {"render_design", "review_render"}
+            if outcome.tool_name in {"render_design", "review_render", "view_artifact"}
             and outcome.succeeded
             and outcome.evidence_ref is not None
         }

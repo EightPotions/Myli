@@ -14,6 +14,7 @@ from ._types import (
     RENDER_TOOL_NAME,
     RETRIEVE_EVIDENCE_TOOL_NAME,
     REVIEW_RENDER_TOOL_NAME,
+    VIEW_ARTIFACT_TOOL_NAME,
     _RunState,
 )
 
@@ -68,9 +69,11 @@ class SchemaMixin:
                     + " Patch is relative to the current design unless base_render_ref "
                     "selects a previously rendered candidate. When supported by the renderer, "
                     "page_numbers selects one or more 1-based pages to render. A successful "
-                    "call returns a render_ref that you can review with review_render (when "
-                    "available) or select directly via selected_render_ref in the final "
-                    "response (with patch null) or via commit_render without rendering again."
+                    "call returns a render_ref that you can"
+                    + (" inspect further with view_artifact," if self.enable_view_artifact is not False else "")
+                    + (" review with review_render," if self.vision_model is not None else "")
+                    + " or select directly via selected_render_ref in the final response "
+                    "(with patch null) or via commit_render without rendering again."
                 )
             definitions.append(
                 ToolDefinition(
@@ -168,7 +171,48 @@ class SchemaMixin:
                     },
                 )
             )
-        if self._compact_render_context or any(config.model_view is not None for config in self._tools.values()):
+        if self.enable_view_artifact is not False:
+            view_properties: dict[str, Any] = {
+                "render_ref": {"type": "string", "minLength": 1},
+                "page_number": {"type": "integer", "minimum": 1},
+                "input_artifact_id": {"type": "string", "minLength": 1},
+                "asset_ref": {"type": "string", "minLength": 1},
+                "detail": {
+                    "type": "string",
+                    "enum": ["auto", "low", "high", "original"],
+                    "description": "Requested visual detail level (default high).",
+                },
+            }
+            if self.image_cropper is not None:
+                view_properties["crop"] = {
+                    "type": "object",
+                    "description": "Normalized [0, 1] bounding box to zoom into.",
+                    "properties": {
+                        "x": {"type": "number", "minimum": 0, "maximum": 1},
+                        "y": {"type": "number", "minimum": 0, "maximum": 1},
+                        "width": {"type": "number", "exclusiveMinimum": 0, "maximum": 1},
+                        "height": {"type": "number", "exclusiveMinimum": 0, "maximum": 1},
+                    },
+                    "required": ["x", "y", "width", "height"],
+                    "additionalProperties": False,
+                }
+            definitions.append(
+                ToolDefinition(
+                    name=VIEW_ARTIFACT_TOOL_NAME,
+                    description=(
+                        "Inspect a run-scoped visual artifact directly in your own context. "
+                        "Provide exactly one of render_ref (with optional page_number), "
+                        "input_artifact_id, or asset_ref, plus optional detail"
+                        + (" and normalized crop region." if self.image_cropper is not None else ".")
+                    ),
+                    input_schema={
+                        "type": "object",
+                        "properties": view_properties,
+                        "additionalProperties": False,
+                    },
+                )
+            )
+        if self._compact_visual_context or any(config.model_view is not None for config in self._tools.values()):
             definitions.append(
                 ToolDefinition(
                     name=RETRIEVE_EVIDENCE_TOOL_NAME,
@@ -216,13 +260,15 @@ class SchemaMixin:
                 and not state.has_unreviewed_render
             ):
                 continue
+            if definition.name == VIEW_ARTIFACT_TOOL_NAME and not self._view_artifact_available(state):
+                continue
             if not (
                 definition.name != RETRIEVE_EVIDENCE_TOOL_NAME
                 or self.stable_tool_definitions
                 or state.compacted_render_context
                 or any(
                     outcome.evidence_ref is not None
-                    and outcome.tool_name not in {RENDER_TOOL_NAME, REVIEW_RENDER_TOOL_NAME}
+                    and outcome.tool_name not in {RENDER_TOOL_NAME, REVIEW_RENDER_TOOL_NAME, VIEW_ARTIFACT_TOOL_NAME}
                     for outcome in state.outcomes
                 )
             ):
@@ -347,6 +393,13 @@ class SchemaMixin:
         if self.limits.max_patch_operations is not None:
             schema["maxItems"] = self.limits.max_patch_operations
         return schema
+
+    def _view_artifact_available(self, state: _RunState[TDesign]) -> bool:
+        if self.enable_view_artifact is True:
+            return True
+        if self.enable_view_artifact is False:
+            return False
+        return self.renderer is not None or bool(self._search_providers) or bool(state.input_artifacts)
 
     def _vision_questions_schema(self) -> dict[str, Any]:
         return {

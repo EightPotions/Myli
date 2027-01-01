@@ -392,10 +392,18 @@ class DefaultModelContextPolicy:
             and isinstance(outcome.result, Mapping)
             and isinstance(outcome.result.get("render_ref"), str)
         )
-        if len(render_outcomes) < 2:
+        view_outcomes = tuple(
+            outcome
+            for outcome in context.tool_outcomes
+            if outcome.tool_name == "view_artifact"
+            and outcome.succeeded
+            and outcome.evidence_ref is not None
+            and isinstance(outcome.result, Mapping)
+        )
+        if len(render_outcomes) < 2 and len(view_outcomes) < 2:
             return source
 
-        latest_render_ref = render_outcomes[-1].result["render_ref"]
+        latest_render_ref = render_outcomes[-1].result["render_ref"] if render_outcomes else None
         committed_render_ref: str | None = None
         for outcome in reversed(context.tool_outcomes):
             if (
@@ -407,37 +415,58 @@ class DefaultModelContextPolicy:
                 committed_render_ref = outcome.result["render_ref"]
                 break
 
-        retained_refs = {latest_render_ref}
+        retained_refs: set[str] = set()
+        if latest_render_ref is not None:
+            retained_refs.add(latest_render_ref)
         if committed_render_ref is not None:
             retained_refs.add(committed_render_ref)
+        latest_view_call_id = view_outcomes[-1].call_id if view_outcomes else None
 
-        compacted: dict[str, tuple[str, str, str]] = {}
-        for outcome in context.tool_outcomes:
-            if outcome.tool_name not in {"render_design", "review_render"}:
-                continue
-            if (
-                not outcome.succeeded
-                or outcome.evidence_ref is None
-                or not isinstance(outcome.result, Mapping)
-                or not isinstance(outcome.result.get("render_ref"), str)
-            ):
-                continue
-            render_ref = outcome.result["render_ref"]
-            if render_ref in retained_refs:
-                continue
-            if _contains_unresolved_high_severity(outcome.result.get("visual_review")):
-                continue
-            if self.min_compacted_bytes > 0 and (outcome.result_size_bytes or 0) < self.min_compacted_bytes:
-                continue
-            compacted[outcome.call_id] = (
-                outcome.tool_name,
-                render_ref,
-                outcome.evidence_ref,
-            )
+        compacted: dict[str, tuple[str, str | None, str]] = {}
+        if len(render_outcomes) >= 2:
+            for outcome in context.tool_outcomes:
+                if outcome.tool_name not in {"render_design", "review_render"}:
+                    continue
+                if (
+                    not outcome.succeeded
+                    or outcome.evidence_ref is None
+                    or not isinstance(outcome.result, Mapping)
+                    or not isinstance(outcome.result.get("render_ref"), str)
+                ):
+                    continue
+                render_ref = outcome.result["render_ref"]
+                if render_ref in retained_refs:
+                    continue
+                if _contains_unresolved_high_severity(outcome.result.get("visual_review")):
+                    continue
+                if self.min_compacted_bytes > 0 and (outcome.result_size_bytes or 0) < self.min_compacted_bytes:
+                    continue
+                compacted[outcome.call_id] = (
+                    outcome.tool_name,
+                    render_ref,
+                    outcome.evidence_ref,
+                )
+        if len(view_outcomes) >= 2:
+            for outcome in view_outcomes:
+                if outcome.call_id == latest_view_call_id:
+                    continue
+                result = outcome.result
+                render_ref = result.get("render_ref") if isinstance(result, Mapping) else None
+                if isinstance(render_ref, str) and render_ref in retained_refs:
+                    continue
+                if self.min_compacted_bytes > 0 and (outcome.result_size_bytes or 0) < self.min_compacted_bytes:
+                    continue
+                compacted[outcome.call_id] = (
+                    outcome.tool_name,
+                    render_ref if isinstance(render_ref, str) else None,
+                    outcome.evidence_ref,  # type: ignore[arg-type]
+                )
         if not compacted:
             return source
         compacted_render_refs = {
-            render_ref for tool_name, render_ref, _evidence_ref in compacted.values() if tool_name == "render_design"
+            render_ref
+            for tool_name, render_ref, _evidence_ref in compacted.values()
+            if tool_name == "render_design" and render_ref is not None
         }
 
         prepared: list[Message] = []
@@ -464,17 +493,17 @@ class DefaultModelContextPolicy:
                 continue
             if message.role == "tool" and message.tool_call_id in compacted:
                 tool_name, render_ref, evidence_ref = compacted[message.tool_call_id]
+                compact_payload: dict[str, Any] = {
+                    "tool": tool_name,
+                    "status": "superseded",
+                    "evidence_ref": evidence_ref,
+                }
+                if render_ref is not None:
+                    compact_payload["render_ref"] = render_ref
                 prepared.append(
                     replace(
                         message,
-                        content=canonical_json_dumps(
-                            {
-                                "tool": tool_name,
-                                "render_ref": render_ref,
-                                "status": "superseded",
-                                "evidence_ref": evidence_ref,
-                            }
-                        ),
+                        content=canonical_json_dumps(compact_payload),
                     )
                 )
                 continue
@@ -733,6 +762,54 @@ class VisionModel(Protocol):
         request: VisualReviewRequest,
     ) -> str | Mapping[str, Any]:
         """Return textual or structured JSON feedback about a validated artifact."""
+
+
+@dataclass(frozen=True, slots=True)
+class CropRegion:
+    """Normalized [0, 1] bounding box for zooming into an image artifact."""
+
+    x: float
+    y: float
+    width: float
+    height: float
+
+    def __post_init__(self) -> None:
+        for name in ("x", "y", "width", "height"):
+            value = getattr(self, name)
+            if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value):
+                raise ValueError(f"CropRegion.{name} must be a finite number.")
+            object.__setattr__(self, name, float(value))
+        if not 0.0 <= self.x < 1.0:
+            raise ValueError("CropRegion.x must be in [0, 1).")
+        if not 0.0 <= self.y < 1.0:
+            raise ValueError("CropRegion.y must be in [0, 1).")
+        if not 0.0 < self.width <= 1.0:
+            raise ValueError("CropRegion.width must be in (0, 1].")
+        if not 0.0 < self.height <= 1.0:
+            raise ValueError("CropRegion.height must be in (0, 1].")
+        if self.x + self.width > 1.0 + 1e-9:
+            raise ValueError("CropRegion.x + width cannot exceed 1.0.")
+        if self.y + self.height > 1.0 + 1e-9:
+            raise ValueError("CropRegion.y + height cannot exceed 1.0.")
+
+    def to_dict(self) -> dict[str, float]:
+        return {
+            "x": self.x,
+            "y": self.y,
+            "width": self.width,
+            "height": self.height,
+        }
+
+
+@runtime_checkable
+class ImageCropper(Protocol):
+    """Application-owned image cropper for zooming into artifacts on demand."""
+
+    async def crop(self, artifact: RenderedArtifact, region: CropRegion) -> RenderedArtifact:
+        """Return a cropped RenderedArtifact without mutating the input."""
+
+
+ImageCropperFunction = Callable[[RenderedArtifact, CropRegion], Awaitable[RenderedArtifact]]
 
 
 @runtime_checkable

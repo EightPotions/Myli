@@ -1022,6 +1022,7 @@ class DesignSpec(Generic[TDesign]):
     normalizer: DesignValidator[TDesign] | None = None
     input_migrator: InputMigrator | None = None
     prompt_schema: Mapping[str, Any] | None = field(default=None, kw_only=True)
+    allow_int_to_float: bool = field(default=False, kw_only=True)
     _schema_validator: Draft202012Validator = field(init=False, repr=False, compare=False)
 
     def __post_init__(self) -> None:
@@ -1035,6 +1036,8 @@ class DesignSpec(Generic[TDesign]):
             raise TypeError("DesignSpec.normalizer must be callable.")
         if self.input_migrator is not None and not callable(self.input_migrator):
             raise TypeError("DesignSpec.input_migrator must be callable.")
+        if not isinstance(self.allow_int_to_float, bool):
+            raise TypeError("DesignSpec.allow_int_to_float must be boolean.")
         try:
             schema = canonical_json_value(self.schema)
             Draft202012Validator.check_schema(schema)
@@ -1081,7 +1084,11 @@ class DesignSpec(Generic[TDesign]):
         self._validate_schema(raw)
         design = self.validator(copy.deepcopy(raw))
         serialized = self.serialize(design)
-        difference = first_json_difference(raw, serialized)
+        difference = first_json_difference(
+            raw,
+            serialized,
+            allow_int_to_float=self.allow_int_to_float,
+        )
         if difference is not None:
             raise ValueError(
                 "The design validator or serializer altered untrusted model output; "

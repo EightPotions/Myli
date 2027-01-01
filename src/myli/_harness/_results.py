@@ -280,12 +280,16 @@ class ResultMixin:
             )
         return candidate_document, candidate_canonical
 
-    @staticmethod
     def _require_exact_candidate(
+        self,
         patched: Mapping[str, Any],
         serialized: Mapping[str, Any],
     ) -> None:
-        difference = first_json_difference(patched, serialized)
+        difference = first_json_difference(
+            patched,
+            serialized,
+            allow_int_to_float=self.design_spec.allow_int_to_float,
+        )
         if difference is not None:
             raise DesignValidationError(
                 "Candidate validation or policy execution altered the patched document; "

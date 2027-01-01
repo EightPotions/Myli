@@ -53,6 +53,7 @@ class PydanticDesignSpec(DesignSpec[TModel], Generic[TModel]):
             serializer=serialize,
             normalizer=normalizer or normalize,
             input_migrator=input_migrator,
+            allow_int_to_float=True,
         )
 
 

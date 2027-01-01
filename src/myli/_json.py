@@ -43,7 +43,13 @@ def canonical_json_dumps(value: Any) -> str:
     )
 
 
-def first_json_difference(left: Any, right: Any, *, pointer: str = "") -> str | None:
+def first_json_difference(
+    left: Any,
+    right: Any,
+    *,
+    pointer: str = "",
+    allow_int_to_float: bool = False,
+) -> str | None:
     """Return the first RFC 6901 pointer where two JSON values differ."""
 
     if isinstance(left, Mapping) and isinstance(right, Mapping):
@@ -51,7 +57,12 @@ def first_json_difference(left: Any, right: Any, *, pointer: str = "") -> str | 
             child_pointer = f"{pointer}/{_pointer_token(key)}"
             if key not in left or key not in right:
                 return child_pointer
-            difference = first_json_difference(left[key], right[key], pointer=child_pointer)
+            difference = first_json_difference(
+                left[key],
+                right[key],
+                pointer=child_pointer,
+                allow_int_to_float=allow_int_to_float,
+            )
             if difference is not None:
                 return difference
         return None
@@ -59,7 +70,12 @@ def first_json_difference(left: Any, right: Any, *, pointer: str = "") -> str | 
     if isinstance(left, list) and isinstance(right, list):
         for index, (left_item, right_item) in enumerate(zip(left, right)):
             child_pointer = f"{pointer}/{index}"
-            difference = first_json_difference(left_item, right_item, pointer=child_pointer)
+            difference = first_json_difference(
+                left_item,
+                right_item,
+                pointer=child_pointer,
+                allow_int_to_float=allow_int_to_float,
+            )
             if difference is not None:
                 return difference
         if len(left) != len(right):
@@ -69,12 +85,22 @@ def first_json_difference(left: Any, right: Any, *, pointer: str = "") -> str | 
     if isinstance(left, (Mapping, list)) or isinstance(right, (Mapping, list)):
         return pointer
 
-    if _same_json_scalar(left, right):
+    if _same_json_scalar(left, right, allow_int_to_float=allow_int_to_float):
         return None
     return pointer
 
 
-def _same_json_scalar(left: Any, right: Any) -> bool:
+def _same_json_scalar(left: Any, right: Any, *, allow_int_to_float: bool = False) -> bool:
+    if (
+        allow_int_to_float
+        and type(left) is int
+        and type(right) is float
+        and math.isfinite(right)
+        and right.is_integer()
+        and int(right) == left
+        and (left != 0 or math.copysign(1.0, right) > 0)
+    ):
+        return True
     if type(left) is not type(right):
         return False
     if isinstance(left, float):

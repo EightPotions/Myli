@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import base64
 import copy
 import json
 from collections import OrderedDict
@@ -103,13 +102,12 @@ def _content(content: MessageContent) -> Any:
                 and not isinstance(height, bool)
                 else " Original dimensions are unavailable."
             )
-            encoded = base64.b64encode(artifact.data).decode("ascii")
             parts.extend(
                 (
                     {"type": "input_text", "text": f"{part.label}.{dimensions}"},
                     {
                         "type": "input_image",
-                        "image_url": f"data:{artifact.media_type};base64,{encoded}",
+                        "image_url": artifact.data_url(),
                         "detail": part.detail,
                     },
                 )
@@ -271,13 +269,12 @@ class OpenAIResponsesVisionModel:
         content: list[dict[str, Any]] = []
         for image in request.images:
             artifact = image.artifact
-            encoded = base64.b64encode(artifact.data).decode("ascii")
             content.extend(
                 (
                     {"type": "input_text", "text": image.label},
                     {
                         "type": "input_image",
-                        "image_url": f"data:{artifact.media_type};base64,{encoded}",
+                        "image_url": artifact.data_url(),
                         "detail": image.detail,
                     },
                 )

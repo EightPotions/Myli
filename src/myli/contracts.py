@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import base64
 import copy
 import json
 import math
@@ -462,6 +463,17 @@ class RenderedArtifact:
     data: bytes = field(repr=False)
     media_type: str = "image/png"
     metadata: Mapping[str, Any] = field(default_factory=dict, compare=False)
+    _data_url_cache: list[str | None] = field(default_factory=lambda: [None], init=False, repr=False, compare=False)
+
+    def data_url(self) -> str:
+        """Return a cached RFC 2397 base64 data URL for this immutable artifact."""
+
+        cached = self._data_url_cache[0]
+        if cached is None:
+            encoded = base64.b64encode(self.data).decode("ascii")
+            cached = f"data:{self.media_type};base64,{encoded}"
+            self._data_url_cache[0] = cached
+        return cached
 
 
 @dataclass(frozen=True, slots=True)

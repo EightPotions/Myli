@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import copy
 from typing import Any
 
 from ..contracts import (
@@ -155,7 +154,7 @@ class SchemaMixin:
             ToolDefinition(
                 name=definition.name,
                 description=definition.description,
-                input_schema=copy.deepcopy(dict(definition.input_schema)),
+                input_schema=definition.input_schema,
             )
             for definition in self._tool_definitions
             if (

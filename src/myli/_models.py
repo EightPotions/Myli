@@ -2,10 +2,10 @@
 
 from __future__ import annotations
 
-import base64
 from collections.abc import Awaitable, Callable, Iterator, Mapping, Sequence
 from contextlib import contextmanager
 from contextvars import ContextVar
+from functools import lru_cache
 from typing import Any, Literal
 
 from jsonschema import Draft202012Validator
@@ -239,12 +239,11 @@ class LiteLLMVisionModel:
                 else " Original dimensions are unavailable."
             )
             user_content.append({"type": "text", "text": f"{image.label}.{dimensions}"})
-            image_data = base64.b64encode(artifact.data).decode("ascii")
             user_content.append(
                 {
                     "type": "image_url",
                     "image_url": {
-                        "url": f"data:{artifact.media_type};base64,{image_data}",
+                        "url": artifact.data_url(),
                         "detail": image.detail,
                     },
                 }
@@ -452,12 +451,11 @@ def _message_content_to_backend(content: Any) -> Any:
                 else " Original dimensions are unavailable."
             )
             converted.append({"type": "text", "text": f"{part.label}.{dimensions}"})
-            image_data = base64.b64encode(artifact.data).decode("ascii")
             converted.append(
                 {
                     "type": "image_url",
                     "image_url": {
-                        "url": f"data:{artifact.media_type};base64,{image_data}",
+                        "url": artifact.data_url(),
                         "detail": part.detail,
                     },
                 }
@@ -482,6 +480,7 @@ def _tool_order(tool: Any) -> tuple[str, str, str]:
     return (tool.name, tool.description, canonical_json_dumps(tool.input_schema))
 
 
+@lru_cache(maxsize=256)
 def _stable_tool_content(content: str) -> str:
     try:
         return canonical_json_dumps(strict_json_loads(content))

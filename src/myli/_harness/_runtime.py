@@ -8,14 +8,18 @@ import inspect
 import random
 import time
 from collections.abc import Mapping, Sequence
+from dataclasses import replace
 from typing import Any
 
 from .._json import validate_json_value
 from .._models import (
     _capture_model_metadata,
 )
+from ..budgets import ToolBudgetContextPolicy
 from ..contracts import (
+    DefaultModelContextPolicy,
     EventHandler,
+    ImageMessagePart,
     Message,
     ModelCallPurpose,
     ModelCallTrace,
@@ -446,6 +450,10 @@ class RuntimeMixin:
         run_prompt_index: int,
     ) -> tuple[Message, ...]:
         pinned_indexes = (0, run_prompt_index)
+        trusted_policy = type(self.model_context_policy) in {
+            DefaultModelContextPolicy,
+            ToolBudgetContextPolicy,
+        }
         context = ModelContext(
             run_id=state.run_id,
             request=state.request,
@@ -453,10 +461,10 @@ class RuntimeMixin:
             step_id=step_id,
             can_edit=state.can_edit,
             capabilities=state.capabilities,
-            tool_outcomes=copy.deepcopy(tuple(state.outcomes)),
+            tool_outcomes=tuple(state.outcomes) if trusted_policy else copy.deepcopy(tuple(state.outcomes)),
             pinned_message_indexes=pinned_indexes,
         )
-        source = copy.deepcopy(tuple(messages))
+        source = tuple(messages) if trusted_policy else tuple(self._isolate_message(message) for message in messages)
         try:
             prepared = self.model_context_policy.prepare(source, context)
         except Exception as exc:
@@ -476,7 +484,33 @@ class RuntimeMixin:
         )
         if self._compact_render_context and self._has_compacted_render(source, prepared_messages, state):
             state.compacted_render_context = True
-        return copy.deepcopy(prepared_messages)
+        return tuple(self._isolate_message(message) for message in prepared_messages)
+
+    @staticmethod
+    def _isolate_message(message: Message) -> Message:
+        content = message.content
+        if isinstance(content, tuple):
+            isolated_parts = []
+            changed = False
+            for part in content:
+                if isinstance(part, ImageMessagePart):
+                    metadata = copy.deepcopy(dict(part.artifact.metadata)) if part.artifact.metadata else {}
+                    isolated_artifact = replace(part.artifact, metadata=metadata)
+                    object.__setattr__(isolated_artifact, "_data_url_cache", part.artifact._data_url_cache)
+                    isolated_parts.append(replace(part, artifact=isolated_artifact))
+                    changed = True
+                else:
+                    isolated_parts.append(part)
+            if changed:
+                content = tuple(isolated_parts)
+        if not message.tool_calls and content is message.content:
+            return message
+        tool_calls = (
+            tuple(replace(call, arguments=copy.deepcopy(dict(call.arguments))) for call in message.tool_calls)
+            if message.tool_calls
+            else message.tool_calls
+        )
+        return replace(message, content=content, tool_calls=tool_calls)
 
     @staticmethod
     def _has_compacted_render(

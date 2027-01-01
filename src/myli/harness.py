@@ -383,7 +383,7 @@ class Myli(
                                 ModelRequest(
                                     messages=prepared_messages,
                                     tools=step_tools,
-                                    output_schema=copy.deepcopy(self._output_schema),
+                                    output_schema=self._output_schema,
                                 )
                             ),
                             timeout=self.limits.model_timeout_seconds,

@@ -686,3 +686,80 @@ def test_litellm_vision_supports_strict_schema_flag() -> None:
 
     assert calls[0]["response_format"]["json_schema"]["strict"] is False
     assert review == {"summary": "Looks good."}
+
+
+def test_rendered_artifact_caches_base64_encoding_across_model_steps(monkeypatch: pytest.MonkeyPatch) -> None:
+    from dataclasses import replace
+
+    from myli import InputArtifact
+
+    encode_calls = 0
+    original_b64encode = base64.b64encode
+
+    def counting_b64encode(data: bytes) -> bytes:
+        nonlocal encode_calls
+        encode_calls += 1
+        return original_b64encode(data)
+
+    monkeypatch.setattr(base64, "b64encode", counting_b64encode)
+
+    responses = iter(
+        [
+            {
+                "choices": [
+                    {
+                        "message": {
+                            "content": None,
+                            "tool_calls": [
+                                {
+                                    "id": "r1",
+                                    "type": "function",
+                                    "function": {"name": "render_design", "arguments": '{"patch":[]}'},
+                                }
+                            ],
+                        }
+                    }
+                ]
+            },
+            {"choices": [{"message": {"content": '{"message":"Done.","patch":null}'}}]},
+        ]
+    )
+
+    async def main_completion(**kwargs):
+        del kwargs
+        return next(responses)
+
+    async def vision_completion(**kwargs):
+        del kwargs
+        return {"choices": [{"message": {"content": "Looks good."}}]}
+
+    async def render(design: dict) -> RenderedArtifact:
+        del design
+        return RenderedArtifact(b"rendered-png", "image/png")
+
+    spec = DesignSpec[dict](
+        name="poster",
+        schema={"type": "object"},
+        validator=lambda value: value,
+        serializer=lambda value: value,
+    )
+    input_image = InputArtifact(
+        id="ref-1",
+        artifact=RenderedArtifact(b"input-image-bytes", "image/png", metadata={"width": 100, "height": 100}),
+        include_in_main_context=True,
+    )
+    harness = Myli(
+        design_spec=spec,
+        main_model=LiteLLMMainModel(model="openai/main", completion=main_completion),
+        vision_model=LiteLLMVisionModel(model="openai/vision", completion=vision_completion),
+        renderer=FunctionRenderer(render),
+    )
+
+    result = asyncio.run(harness.run(request="Inspect.", design={}, input_artifacts=[input_image]))
+
+    assert result.message == "Done."
+    # One encode for the input image (reused on step 0 and step 1) + one encode for the rendered design.
+    assert encode_calls == 2
+
+    replaced = replace(input_image.artifact, data=b"different-bytes")  # type: ignore[arg-type]
+    assert replaced.data_url() != input_image.artifact.data_url()  # type: ignore[union-attr]

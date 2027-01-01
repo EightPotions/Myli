@@ -195,14 +195,15 @@ class ToolExecutionMixin:
             latency_seconds=time.perf_counter() - started,
         )
         execution = replace(execution, outcome=outcome)
-        context = self._tool_context(state, metadata=metadata, extra=(outcome,))
-        for middleware in self.middleware:
-            try:
-                await middleware.after_call(call, outcome, context)
-            except asyncio.CancelledError:
-                raise
-            except Exception as exc:
-                raise ToolExecutionError(f"Tool middleware failed after {call.name}: {exc}") from exc
+        if self.middleware:
+            context = self._tool_context(state, metadata=metadata, extra=(outcome,))
+            for middleware in self.middleware:
+                try:
+                    await middleware.after_call(call, outcome, context)
+                except asyncio.CancelledError:
+                    raise
+                except Exception as exc:
+                    raise ToolExecutionError(f"Tool middleware failed after {call.name}: {exc}") from exc
         return execution
 
     async def _dispatch_tool(

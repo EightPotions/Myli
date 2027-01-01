@@ -640,6 +640,68 @@ def test_myli_reuses_main_model_endpoint_for_vision_by_default() -> None:
     assert harness.vision_model.base_url == "http://localhost:11434"
 
 
+def test_litellm_main_translates_multimodal_tool_messages_for_chat_and_native_modes() -> None:
+    calls = []
+
+    async def completion(**kwargs):
+        calls.append(kwargs)
+        return {"choices": [{"message": {"content": '{"message":"Seen.","patch":null}'}}]}
+
+    artifact = RenderedArtifact(b"rendered-png", "image/png", metadata={"width": 400, "height": 300})
+    request = ModelRequest(
+        messages=(
+            Message(role="system", content="System instructions"),
+            Message(role="user", content="Render it."),
+            Message(
+                role="assistant",
+                tool_calls=(ToolCall(id="r1", name="render_design", arguments={"patch": []}),),
+            ),
+            Message(
+                role="tool",
+                tool_call_id="r1",
+                content=(
+                    TextMessagePart('{"changed":false,"render_ref":"render:1","reviewed":false}'),
+                    ImageMessagePart(artifact=artifact, label="Rendered candidate: render:1", detail="high"),
+                ),
+            ),
+        ),
+        tools=(),
+        output_schema={"type": "object"},
+    )
+
+    fallback_client = LiteLLMMainModel(model="openai/test", completion=completion)
+    asyncio.run(fallback_client.complete(request))
+    fallback_messages = calls[0]["messages"]
+    assert fallback_messages[3] == {
+        "role": "tool",
+        "tool_call_id": "r1",
+        "content": '{"changed":false,"render_ref":"render:1","reviewed":false}',
+    }
+    assert fallback_messages[4]["role"] == "user"
+    assert fallback_messages[4]["content"][1] == {
+        "type": "text",
+        "text": "Rendered candidate: render:1. Original dimensions: 400 by 300 pixels.",
+    }
+    assert fallback_messages[4]["content"][2]["type"] == "image_url"
+    assert fallback_messages[4]["content"][2]["image_url"]["detail"] == "high"
+
+    native_client = LiteLLMMainModel(
+        model="openai/test",
+        native_multimodal_tool_results=True,
+        completion=completion,
+    )
+    asyncio.run(native_client.complete(request))
+    native_messages = calls[1]["messages"]
+    assert len(native_messages) == 4
+    assert native_messages[3]["role"] == "tool"
+    assert native_messages[3]["tool_call_id"] == "r1"
+    assert native_messages[3]["content"][0] == {
+        "type": "text",
+        "text": '{"changed":false,"render_ref":"render:1","reviewed":false}',
+    }
+    assert native_messages[3]["content"][2]["type"] == "image_url"
+
+
 def test_litellm_main_omits_empty_tools_and_supports_strict_schema_flag() -> None:
     calls = []
 

@@ -167,11 +167,14 @@ class OpenAIResponsesMainModel:
         inputs: list[dict[str, Any]] = []
         for message in request.messages:
             if message.role == "tool":
+                output: Any = (
+                    _content(message.content) if isinstance(message.content, tuple) else (message.content or "")
+                )
                 inputs.append(
                     {
                         "type": "function_call_output",
                         "call_id": message.tool_call_id,
-                        "output": message.content or "",
+                        "output": output,
                     }
                 )
                 continue
@@ -284,9 +287,19 @@ class OpenAIResponsesVisionModel:
         content: list[dict[str, Any]] = []
         for image in request.images:
             artifact = image.artifact
+            width = artifact.metadata.get("width")
+            height = artifact.metadata.get("height")
+            dimensions = (
+                f" Original dimensions: {width} by {height} pixels."
+                if isinstance(width, int)
+                and not isinstance(width, bool)
+                and isinstance(height, int)
+                and not isinstance(height, bool)
+                else " Original dimensions are unavailable."
+            )
             content.extend(
                 (
-                    {"type": "input_text", "text": image.label},
+                    {"type": "input_text", "text": f"{image.label}.{dimensions}"},
                     {
                         "type": "input_image",
                         "image_url": artifact.data_url(),

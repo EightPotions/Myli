@@ -126,8 +126,8 @@ class Message:
 
     def __post_init__(self) -> None:
         if isinstance(self.content, tuple):
-            if self.role != "user":
-                raise ValueError("Multimodal message content is supported only for user messages.")
+            if self.role not in {"user", "tool"}:
+                raise ValueError("Multimodal message content is supported only for user and tool messages.")
             if not self.content:
                 raise ValueError("Multimodal message content cannot be empty.")
             if any(not isinstance(part, (TextMessagePart, ImageMessagePart)) for part in self.content):

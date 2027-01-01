@@ -97,6 +97,51 @@ def test_responses_adapter_replays_only_accepted_reasoning_fields() -> None:
     assert calls[1]["input"][3]["type"] == "function_call_output"
 
 
+def test_responses_main_sends_native_multimodal_function_call_output() -> None:
+    calls = []
+
+    async def create(**options):
+        calls.append(options)
+        return SimpleNamespace(output=[], output_text='{"message":"Seen.","patch":null}', id="r2", model="test")
+
+    model = OpenAIResponsesMainModel(
+        client=SimpleNamespace(responses=SimpleNamespace(create=create)),
+        model="test",
+        max_tokens=100,
+    )
+    rendered = RenderedArtifact(b"rendered-png", "image/png", metadata={"width": 640, "height": 480})
+    tool_call = ToolCall(id="call_render", name="render_design", arguments={"patch": []})
+    messages = (
+        Message(role="user", content="Render it."),
+        Message(role="assistant", tool_calls=(tool_call,)),
+        Message(
+            role="tool",
+            tool_call_id="call_render",
+            content=(
+                TextMessagePart('{"changed":false,"render_ref":"render:1","reviewed":false}'),
+                ImageMessagePart(artifact=rendered, label="Rendered candidate: render:1", detail="high"),
+            ),
+        ),
+    )
+
+    response = asyncio.run(model.complete(ModelRequest(messages, (), {"type": "object"})))
+
+    assert response.content == '{"message":"Seen.","patch":null}'
+    tool_output = calls[0]["input"][2]
+    assert tool_output["type"] == "function_call_output"
+    assert tool_output["call_id"] == "call_render"
+    assert tool_output["output"][0] == {
+        "type": "input_text",
+        "text": '{"changed":false,"render_ref":"render:1","reviewed":false}',
+    }
+    assert tool_output["output"][1] == {
+        "type": "input_text",
+        "text": "Rendered candidate: render:1. Original dimensions: 640 by 480 pixels.",
+    }
+    assert tool_output["output"][2]["type"] == "input_image"
+    assert tool_output["output"][2]["detail"] == "high"
+
+
 def test_responses_vision_sends_separate_labeled_images_in_one_request() -> None:
     calls = []
 
@@ -122,8 +167,8 @@ def test_responses_vision_sends_separate_labeled_images_in_one_request() -> None
     assert len(calls) == 1
     content = calls[0]["input"][1]["content"]
     assert [part["text"] for part in content if part["type"] == "input_text"] == [
-        "Page 1",
-        "Page 2",
+        "Page 1. Original dimensions are unavailable.",
+        "Page 2. Original dimensions are unavailable.",
         "Compare spacing.",
     ]
     assert sum(part["type"] == "input_image" for part in content) == 2

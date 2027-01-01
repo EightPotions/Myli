@@ -374,11 +374,12 @@ class RuntimeMixin:
         document: Mapping[str, Any],
         *,
         phase: str,
+        canonical: str | None = None,
     ) -> None:
         limit = self.limits.max_identical_candidates
         if limit is None:
             return
-        signature = (phase, _canonical_json(document))
+        signature = (phase, canonical if canonical is not None else _canonical_json(document))
         count = state.candidate_counts.get(signature, 0) + 1
         state.candidate_counts[signature] = count
         if count > limit:
@@ -390,11 +391,15 @@ class RuntimeMixin:
         *,
         base_document: Mapping[str, Any],
         candidate_document: Mapping[str, Any],
+        base_canonical: str | None = None,
+        candidate_canonical: str | None = None,
     ) -> None:
         limit = self.limits.max_consecutive_noop_renders
         if limit is None:
             return
-        if _canonical_json(candidate_document) == _canonical_json(base_document):
+        left = candidate_canonical if candidate_canonical is not None else _canonical_json(candidate_document)
+        right = base_canonical if base_canonical is not None else _canonical_json(base_document)
+        if left == right:
             state.consecutive_noop_renders += 1
         else:
             state.consecutive_noop_renders = 0

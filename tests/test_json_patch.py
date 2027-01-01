@@ -2,9 +2,12 @@
 
 from __future__ import annotations
 
+from types import MappingProxyType
+
 import pytest
 
 from myli import JsonPatchError, apply_json_patch
+from myli._json import canonical_json_dumps, first_json_difference, validate_json_value
 
 
 def test_add_remove_replace_and_escaped_pointers() -> None:
@@ -96,3 +99,45 @@ def test_patch_operation_count_is_unlimited_by_default() -> None:
     patch = [{"op": "replace", "path": "/value", "value": index} for index in range(1_001)]
 
     assert apply_json_patch({"value": 0}, patch) == {"value": 1_000}
+
+
+def test_copy_expansion_is_rejected_at_the_exact_intermediate_operation() -> None:
+    patch = [
+        {"op": "copy", "from": "/a", "path": "/b"},
+        {"op": "copy", "from": "", "path": "/c"},
+        {"op": "remove", "path": "/c"},
+    ]
+
+    with pytest.raises(JsonPatchError, match=r"Patch operation 1 is invalid: resulting document exceeds"):
+        apply_json_patch({"a": "x" * 60}, patch, max_document_bytes=160)
+
+
+def test_replace_and_move_enforce_exact_document_byte_limit() -> None:
+    result = apply_json_patch(
+        {"a": "x" * 40, "b": "y" * 40},
+        [
+            {"op": "replace", "path": "/a", "value": "z" * 40},
+            {"op": "replace", "path": "/b", "value": "w" * 40},
+        ],
+        max_document_bytes=120,
+    )
+    assert result == {"a": "z" * 40, "b": "w" * 40}
+
+    with pytest.raises(JsonPatchError, match="resulting document exceeds"):
+        apply_json_patch(
+            {"a": "1"},
+            [{"op": "move", "from": "/a", "path": "/" + "k" * 50}],
+            max_document_bytes=40,
+        )
+
+
+def test_json_helpers_preserve_exact_scalar_and_custom_mapping_semantics() -> None:
+    assert first_json_difference({"n": 1}, {"n": 1.0}) == "/n"
+    assert first_json_difference({"n": True}, {"n": 1}) == "/n"
+    assert first_json_difference({"n": 0.0}, {"n": -0.0}) == "/n"
+    assert first_json_difference({"n": 1.5, "s": "ok"}, {"n": 1.5, "s": "ok"}) is None
+    assert canonical_json_dumps(MappingProxyType({"b": 1, "a": MappingProxyType({"d": 4, "c": 3})})) == (
+        '{"a":{"c":3,"d":4},"b":1}'
+    )
+    with pytest.raises(ValueError, match=r"\$/a~1b/0 contains a non-finite number"):
+        validate_json_value({"a/b": [float("nan")]})

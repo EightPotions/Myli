@@ -85,17 +85,20 @@ class ResultMixin:
         try:
             patched = self._apply_patch(state.current_document, raw_patch)
             candidate = self.design_spec.validate_candidate(patched)
-            self._validate_candidate(candidate, state, phase="final")
-            candidate_document = self.design_spec.serialize(candidate)
-            self._require_exact_candidate(patched, candidate_document)
-            self._check_document_size(candidate_document)
+            candidate_document, candidate_canonical = self._validate_candidate_and_serialize(
+                candidate,
+                patched,
+                state,
+                phase="final",
+            )
+            self._check_document_size_canonical(candidate_canonical)
         except DesignValidationError:
             raise
         except RunLimitExceeded:
             raise
         except Exception as exc:
             raise DesignValidationError(f"The proposed design is invalid: {exc}") from exc
-        changed = _canonical_json(candidate_document) != _canonical_json(state.current_document)
+        changed = candidate_canonical != state.current_document_canonical
         patch = tuple(copy.deepcopy(operation) for operation in raw_patch)
         return message, candidate, changed, patch
 
@@ -121,18 +124,22 @@ class ResultMixin:
                 final_candidate = self.design_spec.validate_candidate(patched)
                 final_document = self.design_spec.serialize(final_candidate)
                 self._require_exact_candidate(patched, final_document)
-                self._check_document_size(final_document)
-                if _canonical_json(final_document) != _canonical_json(committed.document):
+                final_canonical = _canonical_json(final_document)
+                self._check_document_size_canonical(final_canonical)
+                if final_canonical != committed.document_canonical:
                     raise DesignValidationError(
                         "The final patch conflicts with the committed render; it must "
                         "produce a canonically identical document."
                     )
 
             candidate = self.design_spec.validate_candidate(committed.document)
-            self._validate_candidate(candidate, state, phase="final")
-            candidate_document = self.design_spec.serialize(candidate)
-            self._require_exact_candidate(committed.document, candidate_document)
-            self._check_document_size(candidate_document)
+            candidate_document, candidate_canonical = self._validate_candidate_and_serialize(
+                candidate,
+                committed.document,
+                state,
+                phase="final",
+            )
+            self._check_document_size_canonical(candidate_canonical)
         except DesignValidationError:
             raise
         except RunLimitExceeded:
@@ -140,7 +147,7 @@ class ResultMixin:
         except Exception as exc:
             raise DesignValidationError(f"The committed design is invalid: {exc}") from exc
 
-        changed = _canonical_json(candidate_document) != _canonical_json(state.current_document)
+        changed = candidate_canonical != state.current_document_canonical
         patch = tuple(copy.deepcopy(operation) for operation in committed.patch)
         return message, candidate, changed, patch
 
@@ -166,6 +173,7 @@ class ResultMixin:
         state: _RunState[TDesign],
         *,
         phase: Literal["render", "final"],
+        record_identical: bool = True,
     ) -> None:
         context = CandidateContext(
             run_id=state.run_id,
@@ -195,12 +203,34 @@ class ResultMixin:
                 raise
             except Exception as exc:
                 raise DesignValidationError(str(exc)) from exc
-        if self.limits.max_identical_candidates is not None:
+        if record_identical and self.limits.max_identical_candidates is not None:
             self._record_candidate(
                 state,
                 self.design_spec.serialize(candidate),
                 phase=phase,
             )
+
+    def _validate_candidate_and_serialize(
+        self,
+        candidate: TDesign,
+        patched: Mapping[str, Any],
+        state: _RunState[TDesign],
+        *,
+        phase: Literal["render", "final"],
+    ) -> tuple[dict[str, Any], str]:
+        self._validate_candidate(candidate, state, phase=phase, record_identical=False)
+        candidate_document = self.design_spec.serialize(candidate)
+        if self.candidate_policies:
+            self._require_exact_candidate(patched, candidate_document)
+        candidate_canonical = _canonical_json(candidate_document)
+        if self.limits.max_identical_candidates is not None:
+            self._record_candidate(
+                state,
+                candidate_document,
+                phase=phase,
+                canonical=candidate_canonical,
+            )
+        return candidate_document, candidate_canonical
 
     @staticmethod
     def _require_exact_candidate(
@@ -312,7 +342,10 @@ class ResultMixin:
             raise ConfigurationError(f"history exceeds the {self.limits.max_history_bytes}-byte limit.")
 
     def _check_document_size(self, document: Mapping[str, Any]) -> None:
-        size = len(_canonical_json(document).encode("utf-8"))
+        self._check_document_size_canonical(_canonical_json(document))
+
+    def _check_document_size_canonical(self, canonical_document: str) -> None:
+        size = len(canonical_document.encode("utf-8"))
         if size > self.limits.max_document_bytes:
             raise ValueError(f"Design document exceeds the {self.limits.max_document_bytes}-byte limit.")
 

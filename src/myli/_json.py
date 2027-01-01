@@ -19,7 +19,7 @@ def strict_json_loads(value: str) -> Any:
 def validate_json_value(value: Any, *, path: str = "$") -> None:
     """Require values that can be represented by interoperable JSON."""
 
-    _validate_json_value(value, path=path, ancestors=set())
+    _validate_json_value(value, base_path=path, segments=[], ancestors=set())
 
 
 def canonical_json_value(value: Any) -> Any:
@@ -32,10 +32,13 @@ def canonical_json_value(value: Any) -> Any:
 def canonical_json_dumps(value: Any) -> str:
     """Serialize strict JSON with stable object ordering and no whitespace."""
 
+    has_custom_mapping = _validate_json_value(value, base_path="$", segments=[], ancestors=set())
+    target = _canonical_json_value(value) if has_custom_mapping else value
     return json.dumps(
-        canonical_json_value(value),
+        target,
         ensure_ascii=False,
         separators=(",", ":"),
+        sort_keys=True,
         allow_nan=False,
     )
 
@@ -66,7 +69,21 @@ def first_json_difference(left: Any, right: Any, *, pointer: str = "") -> str | 
     if isinstance(left, (Mapping, list)) or isinstance(right, (Mapping, list)):
         return pointer
 
-    if json.dumps(
+    if _same_json_scalar(left, right):
+        return None
+    return pointer
+
+
+def _same_json_scalar(left: Any, right: Any) -> bool:
+    if type(left) is not type(right):
+        return False
+    if isinstance(left, float):
+        if not math.isfinite(left) or not math.isfinite(right):
+            raise ValueError("Non-finite number is not valid JSON.")
+        return left == right and math.copysign(1.0, left) == math.copysign(1.0, right)
+    if left is None or isinstance(left, (str, bool, int)):
+        return left == right
+    return json.dumps(
         left,
         ensure_ascii=False,
         separators=(",", ":"),
@@ -76,59 +93,81 @@ def first_json_difference(left: Any, right: Any, *, pointer: str = "") -> str | 
         ensure_ascii=False,
         separators=(",", ":"),
         allow_nan=False,
-    ):
-        return None
-    return pointer
+    )
+
+
+def _format_path(base_path: str, segments: list[str | int]) -> str:
+    if not segments:
+        return base_path
+    parts = [base_path]
+    for segment in segments:
+        parts.append(str(segment) if isinstance(segment, int) else _pointer_token(segment))
+    return "/".join(parts)
 
 
 def _validate_json_value(
     value: Any,
     *,
-    path: str,
+    base_path: str,
+    segments: list[str | int],
     ancestors: set[int],
-) -> None:
+) -> bool:
     if value is None or isinstance(value, (str, bool, int)):
-        return
+        return False
     if isinstance(value, float):
         if not math.isfinite(value):
-            raise ValueError(f"{path} contains a non-finite number.")
-        return
+            raise ValueError(f"{_format_path(base_path, segments)} contains a non-finite number.")
+        return False
 
     if isinstance(value, Mapping):
         identity = id(value)
         if identity in ancestors:
-            raise ValueError(f"{path} contains a circular reference.")
+            raise ValueError(f"{_format_path(base_path, segments)} contains a circular reference.")
+        has_custom_mapping = type(value) is not dict
         ancestors.add(identity)
         try:
             for key, item in value.items():
                 if not isinstance(key, str):
-                    raise TypeError(f"{path} contains a non-string object key.")
-                _validate_json_value(
-                    item,
-                    path=f"{path}/{_pointer_token(key)}",
-                    ancestors=ancestors,
-                )
+                    raise TypeError(f"{_format_path(base_path, segments)} contains a non-string object key.")
+                segments.append(key)
+                try:
+                    if _validate_json_value(
+                        item,
+                        base_path=base_path,
+                        segments=segments,
+                        ancestors=ancestors,
+                    ):
+                        has_custom_mapping = True
+                finally:
+                    segments.pop()
         finally:
             ancestors.remove(identity)
-        return
+        return has_custom_mapping
 
     if isinstance(value, list):
         identity = id(value)
         if identity in ancestors:
-            raise ValueError(f"{path} contains a circular reference.")
+            raise ValueError(f"{_format_path(base_path, segments)} contains a circular reference.")
+        has_custom_mapping = False
         ancestors.add(identity)
         try:
             for index, item in enumerate(value):
-                _validate_json_value(
-                    item,
-                    path=f"{path}/{index}",
-                    ancestors=ancestors,
-                )
+                segments.append(index)
+                try:
+                    if _validate_json_value(
+                        item,
+                        base_path=base_path,
+                        segments=segments,
+                        ancestors=ancestors,
+                    ):
+                        has_custom_mapping = True
+                finally:
+                    segments.pop()
         finally:
             ancestors.remove(identity)
-        return
+        return has_custom_mapping
 
-    raise TypeError(f"{path} contains unsupported JSON value {type(value).__name__}.")
+    raise TypeError(f"{_format_path(base_path, segments)} contains unsupported JSON value {type(value).__name__}.")
 
 
 def _reject_non_finite_constant(value: str) -> NoReturn:

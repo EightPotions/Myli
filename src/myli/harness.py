@@ -315,7 +315,8 @@ class Myli(
         try:
             current_design = self.design_spec.normalize_input(design)
             current_document = self.design_spec.serialize(current_design)
-            self._check_document_size(current_document)
+            current_document_canonical = _canonical_json(current_document)
+            self._check_document_size_canonical(current_document_canonical)
         except Exception as exc:
             raise ConfigurationError(
                 f"The current {self.design_spec.name} input could not be normalized: {exc}"
@@ -326,6 +327,7 @@ class Myli(
             request=request,
             current_design=current_design,
             current_document=current_document,
+            current_document_canonical=current_document_canonical,
             can_edit=bool(can_edit),
             capabilities=resolved_capabilities,
             started_at=started,
@@ -747,7 +749,7 @@ class Myli(
 
     def _run_prompt(self, state: _RunState[TDesign]) -> str:
         schema = _canonical_json(dict(self.design_spec.effective_prompt_schema))
-        document = _canonical_json(state.current_document)
+        document = state.current_document_canonical
         input_artifacts = canonical_json_dumps(
             [
                 {

@@ -169,6 +169,7 @@ class HarnessLimits:
 @dataclass(frozen=True, slots=True)
 class _RenderProposal:
     document: dict[str, Any]
+    document_canonical: str
     patch: tuple[Mapping[str, Any], ...]
     artifact: RenderedArtifact
     artifacts: tuple[RenderedArtifact, ...] = ()
@@ -181,6 +182,7 @@ class _RunState(Generic[TDesign]):
     request: str
     current_design: TDesign
     current_document: dict[str, Any]
+    current_document_canonical: str
     can_edit: bool
     capabilities: frozenset[str]
     started_at: float

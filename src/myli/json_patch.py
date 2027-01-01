@@ -89,7 +89,8 @@ def apply_json_patch(
         raise JsonPatchError(f"JSON Patch exceeds the {resolved.max_operations}-operation limit.")
     if _json_size(patch) > resolved.max_patch_bytes:
         raise JsonPatchError(f"JSON Patch exceeds the {resolved.max_patch_bytes}-byte limit.")
-    if _json_size(document) > resolved.max_document_bytes:
+    upper_bound_bytes = _json_size(document)
+    if upper_bound_bytes > resolved.max_document_bytes:
         raise JsonPatchError(f"Input document exceeds the {resolved.max_document_bytes}-byte limit.")
 
     try:
@@ -98,11 +99,19 @@ def apply_json_patch(
         raise JsonPatchError("Input document nesting is too deep.") from exc
     for index, operation in enumerate(patch):
         try:
-            _validate_operation_limits(operation, resolved)
-            result = _apply_operation(result, operation, max_pointer_depth=resolved.max_pointer_depth)
-            validate_json_value(result)
-            if _json_size(result) > resolved.max_document_bytes:
-                raise JsonPatchError(f"resulting document exceeds the {resolved.max_document_bytes}-byte limit.")
+            value_size = _validate_operation_limits(operation, resolved)
+            result, added_bound = _apply_operation(
+                result,
+                operation,
+                max_pointer_depth=resolved.max_pointer_depth,
+                value_size=value_size,
+            )
+            upper_bound_bytes += added_bound
+            if upper_bound_bytes > resolved.max_document_bytes:
+                exact_size = _json_size(result)
+                if exact_size > resolved.max_document_bytes:
+                    raise JsonPatchError(f"resulting document exceeds the {resolved.max_document_bytes}-byte limit.")
+                upper_bound_bytes = exact_size
         except JsonPatchError as exc:
             raise JsonPatchError(f"Patch operation {index} is invalid: {exc}") from exc
         except (TypeError, ValueError, RecursionError) as exc:
@@ -110,14 +119,30 @@ def apply_json_patch(
     return result
 
 
-def _validate_operation_limits(operation: Any, limits: JsonPatchLimits) -> None:
+def _validate_operation_limits(operation: Any, limits: JsonPatchLimits) -> int:
     if not isinstance(operation, Mapping):
         raise JsonPatchError("the operation must be an object.")
-    if "value" in operation and _json_size(operation["value"]) > limits.max_value_bytes:
-        raise JsonPatchError(f"value exceeds the {limits.max_value_bytes}-byte limit.")
+    if "value" in operation:
+        size = _json_size(operation["value"])
+        if size > limits.max_value_bytes:
+            raise JsonPatchError(f"value exceeds the {limits.max_value_bytes}-byte limit.")
+        return size
+    return 0
 
 
-def _apply_operation(document: Any, operation: Mapping[str, Any], *, max_pointer_depth: int) -> Any:
+def _key_overhead(path: tuple[str, ...]) -> int:
+    if not path:
+        return 0
+    return len(json.dumps(path[-1], ensure_ascii=False).encode("utf-8")) + 2
+
+
+def _apply_operation(
+    document: Any,
+    operation: Mapping[str, Any],
+    *,
+    max_pointer_depth: int,
+    value_size: int,
+) -> tuple[Any, int]:
     name = operation.get("op")
     if not isinstance(name, str) or name not in _OPERATIONS:
         raise JsonPatchError("op must be one of add, remove, replace, move, copy, or test.")
@@ -127,24 +152,24 @@ def _apply_operation(document: Any, operation: Mapping[str, Any], *, max_pointer
 
     path = _parse_pointer(operation["path"], member="path", max_depth=max_pointer_depth)
     if name == "add":
-        return _add(document, path, operation["value"])
+        return _add(document, path, operation["value"]), value_size + _key_overhead(path)
     if name == "remove":
-        return _remove(document, path)[0]
+        return _remove(document, path)[0], 0
     if name == "replace":
-        _get(document, path)
-        return _replace(document, path, operation["value"])
+        return _replace(document, path, operation["value"]), value_size + _key_overhead(path)
     if name == "test":
         if not _json_equal(_get(document, path), operation["value"]):
             raise JsonPatchError("test did not match the value at path.")
-        return document
+        return document, 0
 
     source = _parse_pointer(operation["from"], member="from", max_depth=max_pointer_depth)
     if name == "copy":
-        return _add(document, path, copy.deepcopy(_get(document, source)))
+        copied = copy.deepcopy(_get(document, source))
+        return _add(document, path, copied), _json_size(copied) + _key_overhead(path)
     if len(path) > len(source) and path[: len(source)] == source:
         raise JsonPatchError("move path cannot be a child of from.")
     document, value = _remove(document, source)
-    return _add(document, path, value)
+    return _add(document, path, value), _key_overhead(path)
 
 
 def _parse_pointer(value: Any, *, member: str, max_depth: int) -> tuple[str, ...]:

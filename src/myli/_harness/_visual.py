@@ -90,6 +90,7 @@ class VisualToolsMixin:
                 cause=exc,
             )
         base_document: Mapping[str, Any] = state.current_document
+        base_document_canonical = state.current_document_canonical
         base_patch: tuple[Mapping[str, Any], ...] = ()
         if "base_render_ref" in argument_names:
             base_render_ref = call.arguments["base_render_ref"]
@@ -111,6 +112,7 @@ class VisualToolsMixin:
                     message="The base_render_ref does not identify a successful render from this run.",
                 )
             base_document = base_proposal.document
+            base_document_canonical = base_proposal.document_canonical
             base_patch = base_proposal.patch
         if state.render_calls >= self.limits.max_renders:
             return self._call_error(
@@ -134,16 +136,21 @@ class VisualToolsMixin:
                         "The incremental render patch could not be composed from the current document."
                     )
             candidate = self.design_spec.validate_candidate(patched)
-            self._validate_candidate(candidate, state, phase="render")
-            candidate_document = self.design_spec.serialize(candidate)
-            self._require_exact_candidate(patched, candidate_document)
-            changed = _canonical_json(candidate_document) != _canonical_json(state.current_document)
+            candidate_document, candidate_canonical = self._validate_candidate_and_serialize(
+                candidate,
+                patched,
+                state,
+                phase="render",
+            )
+            changed = candidate_canonical != state.current_document_canonical
             if changed and not state.can_edit:
                 raise DesignValidationError("Editing is disabled; a changed candidate cannot be rendered.")
             self._record_render_progress(
                 state,
                 base_document=base_document,
                 candidate_document=candidate_document,
+                base_canonical=base_document_canonical,
+                candidate_canonical=candidate_canonical,
             )
         except asyncio.CancelledError:
             raise
@@ -222,6 +229,7 @@ class VisualToolsMixin:
         render_ref = f"render:{state.render_calls}"
         state.render_proposals[render_ref] = _RenderProposal(
             document=copy.deepcopy(candidate_document),
+            document_canonical=candidate_canonical,
             patch=composed_patch,
             artifact=artifacts[0],
             artifacts=artifacts,
@@ -281,6 +289,7 @@ class VisualToolsMixin:
             )
         state.committed_render = _RenderProposal(
             document=copy.deepcopy(proposal.document),
+            document_canonical=proposal.document_canonical,
             patch=tuple(copy.deepcopy(operation) for operation in proposal.patch),
             artifact=proposal.artifact,
             artifacts=proposal.artifacts,

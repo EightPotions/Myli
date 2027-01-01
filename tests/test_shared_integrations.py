@@ -1000,3 +1000,98 @@ def test_myli_enforces_render_review_schema_for_responses_and_custom_vision_mode
     # Third review extracted structured unresolved findings from the parsed dict of render:1.
     assert "Unresolved findings from the previous render review" in vision_prompts[2]
     assert "Title blends into background." in vision_prompts[2]
+
+
+def test_visual_helpers_default_to_high_image_detail_and_allow_override() -> None:
+    inspector_requests: list[VisualReviewRequest] = []
+
+    class RecordingVision:
+        async def review(self, request: VisualReviewRequest):
+            inspector_requests.append(request)
+            return {"ok": True}
+
+    async def load_asset(ref, context):
+        del context
+        return RenderedArtifact(ref.encode(), "image/png")
+
+    default_inspector = BatchVisualInspector(
+        vision_model=RecordingVision(),
+        load_artifact=load_asset,
+        response_schema={"type": "object"},
+        response_schema_name="inventory",
+        system_prompt="Inspect.",
+        validate_result=lambda raw, refs: raw,
+    )
+    original_inspector = BatchVisualInspector(
+        vision_model=RecordingVision(),
+        load_artifact=load_asset,
+        response_schema={"type": "object"},
+        response_schema_name="inventory",
+        system_prompt="Inspect.",
+        validate_result=lambda raw, refs: raw,
+        image_detail="original",
+    )
+    ctx = SimpleNamespace(run_id="r1")
+    asyncio.run(default_inspector.inspect({"asset_refs": ["a", "b"], "questions": ["Q?"]}, ctx))
+    asyncio.run(original_inspector.inspect({"asset_refs": ["a"], "questions": ["Q?"]}, ctx))
+
+    assert [img.detail for img in inspector_requests[0].images] == ["high", "high"]
+    assert [img.detail for img in inspector_requests[1].images] == ["original"]
+
+    with pytest.raises(ValueError, match="image_detail"):
+        BatchVisualInspector(
+            vision_model=RecordingVision(),
+            load_artifact=load_asset,
+            response_schema={"type": "object"},
+            response_schema_name="inventory",
+            system_prompt="Inspect.",
+            validate_result=lambda raw, refs: raw,
+            image_detail="ultra",  # type: ignore[arg-type]
+        )
+
+    comp_requests: list[VisualReviewRequest] = []
+
+    async def compare_images(request: VisualReviewRequest):
+        comp_requests.append(request)
+        return {"answers": []}
+
+    async def load_input(ref):
+        del ref
+        return RenderedArtifact(b"ref", "image/png")
+
+    comp_ctx = SimpleNamespace(
+        input_artifacts={"ref": SimpleNamespace(kind="attached_image")},
+        rendered_artifacts={"render:1": RenderedArtifact(b"ren", "image/png")},
+        rendered_page_artifacts={},
+        load_input_artifact=load_input,
+    )
+    default_comp = ReferenceRenderComparator(
+        compare_images=compare_images,
+        response_schema={"type": "object"},
+        response_schema_name="cmp",
+        system_prompt="Compare.",
+        validate_result=lambda raw: raw,
+    )
+    original_comp = ReferenceRenderComparator(
+        compare_images=compare_images,
+        response_schema={"type": "object"},
+        response_schema_name="cmp",
+        system_prompt="Compare.",
+        validate_result=lambda raw: raw,
+        image_detail="original",
+    )
+    asyncio.run(default_comp.compare({"reference_image_id": "ref", "render_ref": "render:1"}, comp_ctx))
+    asyncio.run(original_comp.compare({"reference_image_id": "ref", "render_ref": "render:1"}, comp_ctx))
+
+    assert [img.detail for img in comp_requests[0].images] == ["high", "high"]
+    assert [img.detail for img in comp_requests[1].images] == ["original", "original"]
+
+    with pytest.raises(ValueError, match="image_detail"):
+        ReferenceRenderComparator(
+            compare_images=compare_images,
+            response_schema={"type": "object"},
+            response_schema_name="cmp",
+            system_prompt="Compare.",
+            validate_result=lambda raw: raw,
+            image_detail="ultra",  # type: ignore[arg-type]
+        )

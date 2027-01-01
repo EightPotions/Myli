@@ -10,6 +10,7 @@ from dataclasses import dataclass, field
 from typing import Any
 
 from .contracts import (
+    ImageDetail,
     ReasoningLevel,
     ReasoningSetting,
     RenderedArtifact,
@@ -79,6 +80,7 @@ class BatchVisualInspector:
     max_assets: int = 16
     max_questions: int = 8
     max_cache_entries: int = 256
+    image_detail: ImageDetail = "high"
     reasoning_level: ReasoningSetting = "auto"
     analysis_prompt: str = "Inspect every supplied image. Use these shared questions as guidance:"
     contact_sheet_builder: ContactSheetBuilder | None = None
@@ -93,6 +95,8 @@ class BatchVisualInspector:
             or self.max_cache_entries < 1
         ):
             raise ValueError("max_cache_entries must be a positive integer.")
+        if self.image_detail not in {"auto", "low", "high", "original"}:
+            raise ValueError("image_detail must be auto, low, high, or original.")
         self.reasoning_level = _validate_reasoning_setting(
             self.reasoning_level,
             name="BatchVisualInspector.reasoning_level",
@@ -163,7 +167,9 @@ class BatchVisualInspector:
 
                 artifacts = await _gather_cancelling([self.load_artifact(ref, context) for ref in refs])
                 if len(artifacts) == 1:
-                    images = (VisualReviewImage(artifact=artifacts[0], label=f"Asset: {refs[0]}", detail="original"),)
+                    images = (
+                        VisualReviewImage(artifact=artifacts[0], label=f"Asset: {refs[0]}", detail=self.image_detail),
+                    )
                     layout_prompt = (
                         "The supplied image is the single requested asset at its original "
                         f"resolution. Its exact ref is {refs[0]}."
@@ -174,7 +180,7 @@ class BatchVisualInspector:
                     images, layout_prompt = self.contact_sheet_builder(refs, artifacts)
                 else:
                     images = tuple(
-                        VisualReviewImage(artifact=artifact, label=f"Asset {index}: {ref}", detail="original")
+                        VisualReviewImage(artifact=artifact, label=f"Asset {index}: {ref}", detail=self.image_detail)
                         for index, (ref, artifact) in enumerate(zip(refs, artifacts, strict=True), start=1)
                     )
                     layout_prompt = (
@@ -230,9 +236,12 @@ class ReferenceRenderComparator:
     validate_result: Callable[[Any], Mapping[str, Any]]
     prompt: str = "Compare the supplied reference and rendered reconstruction."
     input_kind: str = "attached_image"
+    image_detail: ImageDetail = "high"
     reasoning_level: ReasoningSetting = "auto"
 
     def __post_init__(self) -> None:
+        if self.image_detail not in {"auto", "low", "high", "original"}:
+            raise ValueError("image_detail must be auto, low, high, or original.")
         object.__setattr__(
             self,
             "reasoning_level",
@@ -282,7 +291,7 @@ class ReferenceRenderComparator:
             )
         review_request = VisualReviewRequest(
             images=(
-                VisualReviewImage(artifact=reference, label="Image 1: reference design", detail="original"),
+                VisualReviewImage(artifact=reference, label="Image 1: reference design", detail=self.image_detail),
                 VisualReviewImage(
                     artifact=rendered,
                     label=(
@@ -290,7 +299,7 @@ class ReferenceRenderComparator:
                         if selected_page is None
                         else f"Image 2: rendered reconstruction, page {selected_page}"
                     ),
-                    detail="original",
+                    detail=self.image_detail,
                 ),
             ),
             prompt=prompt,

@@ -630,11 +630,12 @@ class VisualToolsMixin:
         images: list[VisualReviewImage] = []
         if reference_artifact_id is not None:
             reference_artifact = await self._load_input_artifact(state, reference_artifact_id)
+            reference_detail = state.input_artifacts[reference_artifact_id].detail
             images.append(
                 VisualReviewImage(
                     artifact=reference_artifact,
                     label=f"Reference artifact: {reference_artifact_id}",
-                    detail="original",
+                    detail=reference_detail,
                 )
             )
         if compare_with_render_ref is not None:

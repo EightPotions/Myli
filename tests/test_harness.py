@@ -4891,6 +4891,7 @@ def test_delta_reference_and_structured_render_reviews_enrich_vision_context() -
         ("Previous render (render:1)", b"render-#111111"),
         ("Current render (render:2)", b"render-#222222"),
     ]
+    assert second_req.images[0].detail == "auto"
     assert "Fix low contrast finding f1." in second_req.prompt
     assert '"value":"#222222"' in second_req.prompt
     assert "Low text contrast against #111111." in second_req.prompt

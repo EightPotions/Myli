@@ -48,6 +48,12 @@ available below myli.integrations.
 .. autoclass:: DesignRenderer
    :members:
 
+.. autoclass:: CropRegion
+   :members:
+
+.. autoclass:: ImageCropper
+   :members:
+
 .. autoclass:: RenderedArtifact
    :members:
 

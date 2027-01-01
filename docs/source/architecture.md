@@ -41,25 +41,39 @@ provider-specific wire parameters.
 
 A `ModelContextPolicy` prepares an isolated message view immediately before each
 main-model completion. After three completed main-model calls, its default
-implementation compacts superseded successful render exchanges while retaining
-the latest render, any committed render, candidate references, unresolved
-high-severity findings, tool errors, and authorization evidence. Application
-policies may select or summarize context using run metadata and tool outcomes,
-while Myli keeps the original run history and enforces pinned prompts plus
-complete, uniquely identified assistant tool-call/result groups.
+implementation compacts superseded successful render and `view_artifact`
+exchanges (dropping their superseded image payloads) while retaining the latest
+render, any committed render, the latest artifact view, candidate references,
+unresolved high-severity findings, tool errors, and authorization evidence.
+Application policies may select or summarize context using run metadata and tool
+outcomes, while Myli keeps the original run history and enforces pinned prompts
+plus complete, uniquely identified assistant tool-call/result groups.
 
-VisionModel receives a VisualReviewRequest containing one or more labeled images,
-the review prompt, optional system guidance, detail hints, an optional
-`reasoning_level`, and an optional JSON Schema. This keeps image order and
-semantic roles explicit across the main-agent to vision-agent boundary. Custom
-tools and `myli.visual_tools` helpers can route nested reviews through
-`ToolContext.review_images()` so their latency, usage, and reasoning level are
-recorded in `ModelCallTrace`, `RunUsage`, and `max_total_provider_tokens`. The
-LiteLLM adapter validates structured responses before they become tool evidence.
-The injected OpenAI Responses adapters carry main-model function calls in a
-bounded LRU reasoning cache and publish vision usage metadata; their vision
-adapter uses non-strict schema mode by default, leaving result validation to the
-caller.
+Multimodal main models see user-supplied `InputArtifact`s and rendered designs
+directly by default: `render_design` and the built-in `view_artifact` tool
+return multimodal `Message(role="tool")` payloads (`TextMessagePart` +
+`ImageMessagePart`). `OpenAIResponsesMainModel` emits these natively as
+multimodal `function_call_output` items, while `LiteLLMMainModel` translates
+them into a trailing synthetic user message by default (or native multimodal
+tool messages when `native_multimodal_tool_results=True`). An optional
+`ImageCropper` enables normalized `crop` zooming in `view_artifact`.
+
+An optional `VisionModel` serves as an independent specialist (for fresh-eyes
+`review_render` QA, high-fanout asset triage via `BatchVisualInspector`,
+untrusted asset isolation, or text-only main models). `VisionModel` receives a
+`VisualReviewRequest` containing one or more labeled images, the review prompt
+(enriched with optional `intent`, applied RFC 6902 patch, unresolved prior
+findings, renderer `elements`/`layout` metadata, and optional before/after or
+reference images), optional system guidance, detail hints, an optional
+`reasoning_level`, and an optional JSON Schema (such as
+`DEFAULT_VISUAL_REVIEW_SCHEMA`). Custom tools and `myli.visual_tools` helpers
+can route nested reviews through `ToolContext.review_images()` so their latency,
+usage, and reasoning level are recorded in `ModelCallTrace`, `RunUsage`, and
+`max_total_provider_tokens`. The LiteLLM adapter validates structured responses
+before they become tool evidence. The injected OpenAI Responses adapters carry
+main-model function calls in a bounded LRU reasoning cache and publish vision
+usage metadata; their vision adapter uses non-strict schema mode by default,
+leaving result validation to the caller.
 
 ## Evidence and policy
 

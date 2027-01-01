@@ -27,9 +27,10 @@ myli = Myli(
 )
 ```
 
-The vision model defaults to the main model and inherits its endpoint and key.
-Supply `vision_model`, `vision_base_url`, or `vision_api_key` only when vision
-uses a different model service.
+`vision_model` is optional and is **not** created automatically when only
+`model` is supplied. When `vision_model` is provided as a model string, it
+inherits `base_url` and `api_key` unless `vision_base_url` or `vision_api_key`
+overrides them.
 
 `output_mode` supports three portability modes:
 
@@ -264,18 +265,34 @@ reference back to `render_design` as `base_render_ref` to apply a revision patch
 to that rendered candidate. Incremental renders can be chained, and Myli composes
 their patches so the selected proposal remains relative to the original document.
 
-Rendering and visual review are decoupled:
+Rendering, direct main-agent sight, and optional visual review are decoupled:
 
-- A `renderer` can be configured without a `vision_model` (including with
-  `on_rendered_candidate` or `include_rendered_artifacts_in_main_context=True`)
-  to preview renders at zero vision cost.
-- Set `Myli(..., auto_review_renders=False)` to make `render_design` render-only
-  and expose the separate `review_render(render_ref, questions?, reasoning_level?)`
-  tool so the agent pays for visual review only when needed (bounded by
-  `HarnessLimits.max_render_reviews`).
-- With the default `auto_review_renders=True`, the model can still pass
-  `review=False` to `render_design` for a preview-only render and optionally call
-  `review_render` afterward without re-rendering.
+- By default, multimodal main models see images directly:
+  `InputArtifact.include_in_main_context` defaults to `True`,
+  `include_rendered_artifacts_in_main_context` defaults to `True` whenever a
+  `renderer` is configured (with configurable `rendered_artifact_detail="high"`),
+  and `auto_review_renders` defaults to `False`.
+- Rendered images and on-demand `view_artifact` results are attached directly to
+  `Message(role="tool")` payloads—sent natively inside `function_call_output`
+  on `OpenAIResponsesMainModel`, and translated to a trailing synthetic user
+  message on `LiteLLMMainModel` (or sent natively when
+  `native_multimodal_tool_results=True`).
+- The built-in `view_artifact` tool lets the main model inspect any run-scoped
+  `render_ref` (with optional `page_number`), `input_artifact_id`, or discovered
+  `asset_ref` on demand with chosen `detail` and optional normalized `crop`
+  (when `image_cropper` is configured). Set `enable_view_artifact=False` and
+  `include_rendered_artifacts_in_main_context=False` for text-only main models.
+- When an optional `vision_model` is configured, `review_render` is available on
+  demand (bounded by `HarnessLimits.max_render_reviews`) and accepts optional
+  `intent`, `questions`, `compare_with_render_ref` (before/after comparison),
+  `reference_artifact_id` (reference comparison), and `reasoning_level`.
+  Incremental reviews automatically include the applied RFC 6902 patch,
+  unresolved prior findings, and any `elements`/`layout` metadata attached by
+  the renderer. Pass `render_review_schema=DEFAULT_VISUAL_REVIEW_SCHEMA` (or a
+  custom JSON Schema) for structured review outputs.
+- Set `Myli(..., auto_review_renders=True)` with a configured `vision_model` to
+  run inline visual review on every `render_design` call (the model can still
+  pass `review=False` for a preview-only render).
 
 To select a previously rendered candidate without an extra `commit_render` tool
 round-trip, the model can set `selected_render_ref` to its `render_ref` with

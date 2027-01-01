@@ -4818,6 +4818,92 @@ def test_default_model_context_policy_compacts_superseded_view_artifact_calls() 
     assert result.message == "Compacted."
 
 
+def test_default_model_context_policy_retains_high_severity_review_render_and_counts_image_bytes() -> None:
+    class LargeRenderer(FakeRenderer):
+        async def render(self, design: dict[str, Any]) -> RenderedArtifact:
+            self.designs.append(design)
+            return RenderedArtifact(b"x" * 2048, "image/png")
+
+    reviews = iter(
+        [
+            {"findings": [{"severity": "high", "issue": "Clashing text", "resolved": False}]},
+            {"findings": [{"severity": "low", "issue": "Minor margin", "resolved": False}]},
+        ]
+    )
+
+    class StructuredVision:
+        async def review(self, request: VisualReviewRequest) -> dict[str, Any]:
+            del request
+            return next(reviews)
+
+    def verify_compaction(request: ModelRequest) -> ModelResponse:
+        tool_by_id = {
+            msg.tool_call_id: msg for msg in request.messages if msg.role == "tool" and msg.tool_call_id is not None
+        }
+        # render:1 had a separate review_render with an unresolved high-severity finding,
+        # so BOTH render:1's render_design (with its image) and its review_render stay uncompacted.
+        assert isinstance(tool_by_id["r1"].content, tuple)
+        assert tool_message_json(tool_by_id["r1"].content)["render_ref"] == "render:1"
+        assert "status" not in tool_message_json(tool_by_id["rev1"].content)
+
+        # render:2 only had a low-severity finding and its image is 2048 bytes (>= min_compacted_bytes=1024),
+        # so render:2's render_design IS compacted (dropping its image).
+        assert isinstance(tool_by_id["r2"].content, str)
+        assert tool_message_json(tool_by_id["r2"].content)["status"] == "superseded"
+
+        # render:3 is the latest render and remains complete with its image.
+        assert isinstance(tool_by_id["r3"].content, tuple)
+        return ModelResponse(content=json.dumps({"message": "Verified.", "patch": None}))
+
+    model = FakeMainAgent(
+        [
+            ModelResponse(
+                tool_calls=(
+                    ToolCall(
+                        id="r1",
+                        name="render_design",
+                        arguments={"patch": [{"op": "replace", "path": "/background", "value": "#111111"}]},
+                    ),
+                )
+            ),
+            ModelResponse(
+                tool_calls=(ToolCall(id="rev1", name="review_render", arguments={"render_ref": "render:1"}),)
+            ),
+            ModelResponse(
+                tool_calls=(
+                    ToolCall(
+                        id="r2",
+                        name="render_design",
+                        arguments={"patch": [{"op": "replace", "path": "/background", "value": "#222222"}]},
+                    ),
+                )
+            ),
+            ModelResponse(
+                tool_calls=(ToolCall(id="rev2", name="review_render", arguments={"render_ref": "render:2"}),)
+            ),
+            ModelResponse(
+                tool_calls=(
+                    ToolCall(
+                        id="r3",
+                        name="render_design",
+                        arguments={"patch": [{"op": "replace", "path": "/background", "value": "#333333"}]},
+                    ),
+                )
+            ),
+            verify_compaction,
+        ]
+    )
+    harness = Myli(
+        main_model=model,
+        vision_model=StructuredVision(),
+        design_spec=DESIGN_SPEC,
+        renderer=LargeRenderer(),
+        model_context_policy=DefaultModelContextPolicy(compact_after_model_calls=3, min_compacted_bytes=1024),
+    )
+    result = asyncio.run(harness.run(request="Iterate background.", design=CURRENT_DESIGN, can_edit=True))
+    assert result.message == "Verified."
+
+
 def test_delta_reference_and_structured_render_reviews_enrich_vision_context() -> None:
     class LayoutRenderer(FakeRenderer):
         async def render(self, design: dict[str, Any]) -> RenderedArtifact:

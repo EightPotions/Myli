@@ -420,7 +420,36 @@ class DefaultModelContextPolicy:
             retained_refs.add(latest_render_ref)
         if committed_render_ref is not None:
             retained_refs.add(committed_render_ref)
+        latest_review_by_ref: dict[str, Any] = {}
+        for outcome in context.tool_outcomes:
+            if (
+                outcome.tool_name in {"render_design", "review_render"}
+                and outcome.succeeded
+                and isinstance(outcome.result, Mapping)
+                and isinstance(outcome.result.get("render_ref"), str)
+                and "visual_review" in outcome.result
+            ):
+                latest_review_by_ref[outcome.result["render_ref"]] = outcome.result["visual_review"]
+        for render_ref, visual_review in latest_review_by_ref.items():
+            if _contains_unresolved_high_severity(visual_review):
+                retained_refs.add(render_ref)
         latest_view_call_id = view_outcomes[-1].call_id if view_outcomes else None
+
+        tool_message_bytes: dict[str, int] = {}
+        if self.min_compacted_bytes > 0:
+            for message in source:
+                if message.role != "tool" or message.tool_call_id is None:
+                    continue
+                if isinstance(message.content, tuple):
+                    size = 0
+                    for part in message.content:
+                        if isinstance(part, TextMessagePart):
+                            size += len(part.text.encode("utf-8"))
+                        elif isinstance(part, ImageMessagePart):
+                            size += len(part.artifact.data)
+                    tool_message_bytes[message.tool_call_id] = size
+                elif isinstance(message.content, str):
+                    tool_message_bytes[message.tool_call_id] = len(message.content.encode("utf-8"))
 
         compacted: dict[str, tuple[str, str | None, str]] = {}
         if len(render_outcomes) >= 2:
@@ -439,7 +468,8 @@ class DefaultModelContextPolicy:
                     continue
                 if _contains_unresolved_high_severity(outcome.result.get("visual_review")):
                     continue
-                if self.min_compacted_bytes > 0 and (outcome.result_size_bytes or 0) < self.min_compacted_bytes:
+                effective_bytes = max(outcome.result_size_bytes or 0, tool_message_bytes.get(outcome.call_id, 0))
+                if self.min_compacted_bytes > 0 and effective_bytes < self.min_compacted_bytes:
                     continue
                 compacted[outcome.call_id] = (
                     outcome.tool_name,
@@ -454,7 +484,8 @@ class DefaultModelContextPolicy:
                 render_ref = result.get("render_ref") if isinstance(result, Mapping) else None
                 if isinstance(render_ref, str) and render_ref in retained_refs:
                     continue
-                if self.min_compacted_bytes > 0 and (outcome.result_size_bytes or 0) < self.min_compacted_bytes:
+                effective_bytes = max(outcome.result_size_bytes or 0, tool_message_bytes.get(outcome.call_id, 0))
+                if self.min_compacted_bytes > 0 and effective_bytes < self.min_compacted_bytes:
                     continue
                 compacted[outcome.call_id] = (
                     outcome.tool_name,

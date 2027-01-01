@@ -4,10 +4,15 @@ from types import SimpleNamespace
 import pytest
 
 from myli import (
+    DesignSpec,
+    FunctionRenderer,
     ImageMessagePart,
     Message,
     ModelContext,
+    ModelProtocolError,
     ModelRequest,
+    Myli,
+    ProviderRateLimitError,
     RenderedArtifact,
     TextMessagePart,
     ToolBudgetContextPolicy,
@@ -268,3 +273,168 @@ def test_visual_helpers_batch_assets_and_compare_a_render() -> None:
     assert comparison_requests[-1].images[1].label.endswith("page 1")
     with pytest.raises(ValueError, match="selected page"):
         asyncio.run(comparator.compare({**page_arguments, "page_number": 3}, context))
+
+
+def test_responses_main_bounds_reasoning_cache_sorts_tools_and_enforces_strict_json() -> None:
+    calls = []
+    step = 0
+
+    async def create(**options):
+        nonlocal step
+        calls.append(options)
+        step += 1
+        if step <= 3:
+            reasoning = SimpleNamespace(
+                type="reasoning",
+                model_dump=lambda **kwargs: {
+                    "type": "reasoning",
+                    "id": f"rs_{step}",
+                    "encrypted_content": f"enc_{step}",
+                },
+            )
+            function = SimpleNamespace(
+                type="function_call",
+                call_id=f"call_{step}",
+                name="a_tool",
+                arguments='{"z": 2, "a": 1}',
+            )
+            return SimpleNamespace(output=[reasoning, function], output_text="", id=f"r{step}", model="test")
+        return SimpleNamespace(
+            output=[
+                SimpleNamespace(
+                    type="function_call",
+                    call_id="call_bad",
+                    name="a_tool",
+                    arguments='{"x": NaN}',
+                )
+            ],
+            output_text="",
+            id="r4",
+            model="test",
+        )
+
+    model = OpenAIResponsesMainModel(
+        client=SimpleNamespace(responses=SimpleNamespace(create=create)),
+        model="test",
+        max_tokens=100,
+        reasoning_effort="low",
+        max_cached_reasoning_calls=2,
+    )
+    tools = (
+        ToolDefinition("z_tool", "Z", {"type": "object"}),
+        ToolDefinition("a_tool", "A", {"type": "object"}),
+    )
+    user = Message(role="user", content="Run.")
+    for _ in range(3):
+        asyncio.run(model.complete(ModelRequest((user,), tools, {"type": "object"})))
+
+    assert [tool["name"] for tool in calls[0]["tools"]] == ["a_tool", "z_tool"]
+    assert list(model._reasoning_by_call_id) == ["call_2", "call_3"]
+
+    with pytest.raises(ModelProtocolError, match="invalid JSON arguments"):
+        asyncio.run(model.complete(ModelRequest((user,), tools, {"type": "object"})))
+
+
+def test_responses_adapters_translate_provider_errors_and_capture_vision_usage() -> None:
+    class FakeRateLimitError(Exception):
+        status_code = 429
+
+    async def failing_create(**options):
+        del options
+        raise FakeRateLimitError("slow down")
+
+    failing_main = OpenAIResponsesMainModel(
+        client=SimpleNamespace(responses=SimpleNamespace(create=failing_create)),
+        model="test",
+        max_tokens=100,
+        reasoning_effort=None,
+    )
+    failing_vision = OpenAIResponsesVisionModel(
+        client=SimpleNamespace(responses=SimpleNamespace(create=failing_create)),
+        model="vision-test",
+        max_tokens=100,
+    )
+    with pytest.raises(ProviderRateLimitError):
+        asyncio.run(failing_main.complete(ModelRequest((Message(role="user", content="Hi"),), (), {"type": "object"})))
+    with pytest.raises(ProviderRateLimitError):
+        asyncio.run(
+            failing_vision.review(
+                VisualReviewRequest(images=(VisualReviewImage(RenderedArtifact(b"png")),), prompt="Review.")
+            )
+        )
+
+    main_turns = iter(
+        [
+            SimpleNamespace(
+                id="resp-main-1",
+                model="gpt-main",
+                usage={"input_tokens": 50, "output_tokens": 10},
+                output=[
+                    SimpleNamespace(
+                        type="function_call",
+                        call_id="render-1",
+                        name="render_design",
+                        arguments='{"patch":[]}',
+                    )
+                ],
+                output_text="",
+            ),
+            SimpleNamespace(
+                id="resp-main-2",
+                model="gpt-main",
+                usage={"input_tokens": 70, "output_tokens": 15},
+                output=[],
+                output_text='{"message":"Reviewed.","patch":null}',
+            ),
+        ]
+    )
+
+    async def main_create(**options):
+        del options
+        return next(main_turns)
+
+    async def vision_create(**options):
+        del options
+        return SimpleNamespace(
+            id="resp-vision-1",
+            model="gpt-vision",
+            usage={"input_tokens": 120, "output_tokens": 30},
+            output_text="Balanced layout.",
+        )
+
+    async def render(design):
+        del design
+        return RenderedArtifact(b"png-bytes", "image/png")
+
+    spec = DesignSpec[dict](
+        name="poster",
+        schema={"type": "object"},
+        validator=lambda value: value,
+        serializer=lambda value: value,
+    )
+    harness = Myli(
+        design_spec=spec,
+        main_model=OpenAIResponsesMainModel(
+            client=SimpleNamespace(responses=SimpleNamespace(create=main_create)),
+            model="gpt-main",
+            max_tokens=200,
+            reasoning_effort=None,
+        ),
+        vision_model=OpenAIResponsesVisionModel(
+            client=SimpleNamespace(responses=SimpleNamespace(create=vision_create)),
+            model="gpt-vision",
+            max_tokens=200,
+        ),
+        renderer=FunctionRenderer(render),
+    )
+
+    result = asyncio.run(harness.run(request="Inspect.", design={}))
+
+    assert result.message == "Reviewed."
+    vision_calls = [call for call in result.model_calls if call.purpose == "render_review"]
+    assert len(vision_calls) == 1
+    assert vision_calls[0].input_tokens == 120
+    assert vision_calls[0].output_tokens == 30
+    assert vision_calls[0].provider == "openai"
+    assert result.usage.input_tokens == 50 + 120 + 70
+    assert result.usage.output_tokens == 10 + 30 + 15

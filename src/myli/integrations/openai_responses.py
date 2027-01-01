@@ -5,9 +5,12 @@ from __future__ import annotations
 import base64
 import copy
 import json
+from collections import OrderedDict
 from collections.abc import Mapping
 from typing import Any
 
+from .._json import canonical_json_dumps, canonical_json_value, strict_json_loads, validate_json_value
+from .._models import _MODEL_METADATA_CAPTURE, _provider_error, _tool_order
 from ..contracts import (
     ImageMessagePart,
     MessageContent,
@@ -17,7 +20,7 @@ from ..contracts import (
     ToolCall,
     VisualReviewRequest,
 )
-from ..errors import ModelProtocolError
+from ..errors import ConfigurationError, ModelProtocolError, MyliError
 
 
 def _value(value: Any, name: str, default: Any = None) -> Any:
@@ -34,6 +37,26 @@ def _usage_mapping(value: Any) -> dict[str, Any] | None:
     return {"value": str(value)}
 
 
+def _response_metadata(response: Any, *, default_model: str) -> dict[str, Any]:
+    metadata: dict[str, Any] = {
+        "provider": "openai",
+        "model": _value(response, "model", default_model) or default_model,
+    }
+    response_id = _value(response, "id")
+    if response_id is not None:
+        metadata["provider_response_id"] = response_id
+    usage = _usage_mapping(_value(response, "usage"))
+    if usage is not None:
+        metadata["usage"] = usage
+    return metadata
+
+
+def _record_captured_metadata(metadata: Mapping[str, Any]) -> None:
+    capture = _MODEL_METADATA_CAPTURE.get()
+    if capture is not None:
+        capture.update(metadata)
+
+
 def _tool_call(call_id: Any, name: Any, raw_arguments: Any) -> ToolCall:
     if not isinstance(call_id, str) or not call_id:
         raise ModelProtocolError("The model returned a tool call without an ID.")
@@ -41,17 +64,23 @@ def _tool_call(call_id: Any, name: Any, raw_arguments: Any) -> ToolCall:
         raise ModelProtocolError("The model returned a tool call without a name.")
     if isinstance(raw_arguments, str):
         try:
-            arguments = json.loads(raw_arguments)
+            arguments = strict_json_loads(raw_arguments)
         except json.JSONDecodeError as exc:
             raise ModelProtocolError(
                 f"Tool {name} returned invalid JSON arguments at line {exc.lineno}, column {exc.colno}."
             ) from exc
+        except (TypeError, ValueError) as exc:
+            raise ModelProtocolError(f"Tool {name} returned invalid JSON arguments: {exc}") from exc
     elif isinstance(raw_arguments, Mapping):
         arguments = dict(raw_arguments)
     else:
         raise ModelProtocolError(f"Tool {name} arguments must be a JSON object.")
     if not isinstance(arguments, dict):
         raise ModelProtocolError(f"Tool {name} arguments must be a JSON object.")
+    try:
+        validate_json_value(arguments)
+    except (TypeError, ValueError) as exc:
+        raise ModelProtocolError(f"Tool {name} arguments must contain valid JSON values.") from exc
     return ToolCall(id=call_id, name=name, arguments=arguments)
 
 
@@ -100,12 +129,33 @@ class OpenAIResponsesMainModel:
         model: str,
         max_tokens: int,
         reasoning_effort: str | None,
+        max_cached_reasoning_calls: int = 1_024,
     ) -> None:
+        if (
+            isinstance(max_cached_reasoning_calls, bool)
+            or not isinstance(max_cached_reasoning_calls, int)
+            or max_cached_reasoning_calls < 1
+        ):
+            raise ConfigurationError("max_cached_reasoning_calls must be a positive integer.")
         self.client = client
         self.model = model
+        self.provider = "openai"
         self.max_tokens = max_tokens
         self.reasoning_effort = reasoning_effort
-        self._reasoning_by_call_id: dict[str, list[dict[str, Any]]] = {}
+        self.max_cached_reasoning_calls = max_cached_reasoning_calls
+        self._reasoning_by_call_id: OrderedDict[str, list[dict[str, Any]]] = OrderedDict()
+
+    def _get_reasoning(self, call_id: str) -> list[dict[str, Any]] | None:
+        reasoning = self._reasoning_by_call_id.get(call_id)
+        if reasoning is not None:
+            self._reasoning_by_call_id.move_to_end(call_id)
+        return reasoning
+
+    def _remember_reasoning(self, call_id: str, reasoning: list[dict[str, Any]]) -> None:
+        self._reasoning_by_call_id[call_id] = reasoning
+        self._reasoning_by_call_id.move_to_end(call_id)
+        while len(self._reasoning_by_call_id) > self.max_cached_reasoning_calls:
+            self._reasoning_by_call_id.popitem(last=False)
 
     async def complete(self, request: ModelRequest) -> ModelResponse:
         inputs: list[dict[str, Any]] = []
@@ -120,7 +170,7 @@ class OpenAIResponsesMainModel:
                 )
                 continue
             if message.tool_calls:
-                reasoning = self._reasoning_by_call_id.get(message.tool_calls[0].id)
+                reasoning = self._get_reasoning(message.tool_calls[0].id)
                 if reasoning:
                     inputs.extend(copy.deepcopy(reasoning))
             if message.content is not None:
@@ -131,7 +181,7 @@ class OpenAIResponsesMainModel:
                         "type": "function_call",
                         "call_id": call.id,
                         "name": call.name,
-                        "arguments": json.dumps(dict(call.arguments), ensure_ascii=False),
+                        "arguments": canonical_json_dumps(call.arguments),
                     }
                 )
 
@@ -151,16 +201,24 @@ class OpenAIResponsesMainModel:
                     "type": "function",
                     "name": tool.name,
                     "description": tool.description,
-                    "parameters": copy.deepcopy(dict(tool.input_schema)),
+                    "parameters": canonical_json_value(tool.input_schema),
                     "strict": False,
                 }
-                for tool in request.tools
+                for tool in sorted(request.tools, key=_tool_order)
             ]
 
-        response = await self.client.responses.create(**options)
+        try:
+            response = await self.client.responses.create(**options)
+        except MyliError:
+            raise
+        except Exception as exc:
+            raise _provider_error(exc) from exc
+
+        metadata = _response_metadata(response, default_model=self.model)
+        _record_captured_metadata(metadata)
         calls: list[ToolCall] = []
         reasoning: list[dict[str, Any]] = []
-        for item in response.output:
+        for item in _value(response, "output", ()) or ():
             kind = _value(item, "type")
             if kind == "reasoning":
                 raw = item.model_dump(mode="json", exclude_none=True) if hasattr(item, "model_dump") else dict(item)
@@ -180,15 +238,11 @@ class OpenAIResponsesMainModel:
                     )
                 )
         for call in calls:
-            self._reasoning_by_call_id[call.id] = reasoning
+            self._remember_reasoning(call.id, reasoning)
         return ModelResponse(
-            content=response.output_text or None,
+            content=_value(response, "output_text") or None,
             tool_calls=tuple(calls),
-            metadata={
-                "provider_response_id": _value(response, "id"),
-                "model": _value(response, "model", self.model),
-                "usage": _usage_mapping(_value(response, "usage")),
-            },
+            metadata=metadata,
         )
 
 
@@ -207,6 +261,7 @@ class OpenAIResponsesVisionModel:
     ) -> None:
         self.client = client
         self.model = model
+        self.provider = "openai"
         self.max_tokens = max_tokens
         self.reasoning_effort = reasoning_effort
         self.system_prompt = system_prompt
@@ -244,9 +299,19 @@ class OpenAIResponsesVisionModel:
                 "format": {
                     "type": "json_schema",
                     "name": request.response_schema_name,
-                    "schema": request.response_schema,
+                    "schema": canonical_json_value(request.response_schema),
                     "strict": self.strict_schema,
                 }
             }
-        response = await self.client.responses.create(**options)
-        return response.output_text
+        try:
+            response = await self.client.responses.create(**options)
+        except MyliError:
+            raise
+        except Exception as exc:
+            raise _provider_error(exc) from exc
+
+        _record_captured_metadata(_response_metadata(response, default_model=self.model))
+        output_text = _value(response, "output_text")
+        if not isinstance(output_text, str) or not output_text.strip():
+            raise ModelProtocolError("Vision model response was empty.")
+        return output_text

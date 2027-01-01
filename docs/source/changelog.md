@@ -5,6 +5,12 @@ the public contracts evolve.
 
 ## Unreleased
 
+## 0.7.1
+
+- Streamlined `README.md` for PyPI and updated the Sphinx reference and guides
+  for the `0.7.0` per-request reasoning, retry, caching, and parallel-tool
+  updates.
+
 ## 0.7.0
 
 - Added provider-neutral, per-request reasoning controls via `ReasoningLevel`

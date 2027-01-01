@@ -4157,6 +4157,81 @@ def test_sub_call_reasoning_level_can_be_auto_chosen_by_agent_or_user_configured
     assert vision_requests[0].reasoning_level == ReasoningLevel.FAST
 
 
+def test_run_reasoning_level_ceiling_clamps_custom_policy_and_agent_tool_choices() -> None:
+    vision_requests: list[VisualReviewRequest] = []
+
+    class RecordingVision:
+        async def review(self, request: VisualReviewRequest) -> str:
+            vision_requests.append(request)
+            return "Reviewed."
+
+    class AlwaysDeepPolicy:
+        def select(self, context: ReasoningContext) -> ReasoningLevel:
+            del context
+            return ReasoningLevel.DEEP
+
+    photo = Asset(
+        id="photo-1",
+        uri="asset://photo-1",
+        kind="photo",
+        preview=RenderedArtifact(b"preview-png", "image/png"),
+    )
+    library = FakeSearch("library", [photo])
+
+    def call_tools_with_deep(request: ModelRequest) -> ModelResponse:
+        ref = searched_asset_ref(request, source="library", asset_id="photo-1")
+        return ModelResponse(
+            tool_calls=(
+                ToolCall(id="insp", name="inspect_asset", arguments={"asset_ref": ref, "reasoning_level": "deep"}),
+                ToolCall(id="rend", name="render_design", arguments={"patch": [], "reasoning_level": "deep"}),
+            )
+        )
+
+    model = FakeMainAgent(
+        [
+            ModelResponse(tool_calls=(ToolCall(id="s1", name="search_assets_library", arguments={"query": "photo"}),)),
+            call_tools_with_deep,
+            ModelResponse(
+                tool_calls=(
+                    ToolCall(
+                        id="rev",
+                        name="review_render",
+                        arguments={"render_ref": "render:1", "reasoning_level": "deep"},
+                    ),
+                )
+            ),
+            ModelResponse(content=json.dumps({"message": "Done.", "patch": None})),
+        ]
+    )
+    harness = Myli(
+        main_model=model,
+        vision_model=RecordingVision(),
+        design_spec=DESIGN_SPEC,
+        renderer=FakeRenderer(),
+        asset_search_providers=[library],
+        auto_review_renders=True,
+        reasoning_policy=AlwaysDeepPolicy(),
+    )
+
+    result = asyncio.run(
+        harness.run(
+            request="Review.",
+            design=CURRENT_DESIGN,
+            reasoning_level=ReasoningLevel.FAST,
+        )
+    )
+
+    assert result.message == "Done."
+    # Custom policy returning DEEP is clamped to the run ceiling (FAST).
+    assert all(req.reasoning_level == ReasoningLevel.FAST for req in model.requests)
+    # Agent-requested DEEP on inspect_asset, render_design, and review_render is clamped to FAST.
+    assert [req.reasoning_level for req in vision_requests] == [
+        ReasoningLevel.FAST,
+        ReasoningLevel.FAST,
+        ReasoningLevel.FAST,
+    ]
+
+
 def test_final_response_selected_render_ref_eliminates_commit_render_round_trip() -> None:
     patch = [{"op": "replace", "path": "/background", "value": "#123456"}]
     seen_contexts: list[CandidateContext] = []

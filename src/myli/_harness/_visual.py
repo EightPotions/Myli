@@ -65,7 +65,10 @@ class VisualToolsMixin:
             raw = arguments["reasoning_level"]
             if not isinstance(raw, str):
                 raise ValueError(f"{tool_name} reasoning_level must be off, fast, or deep.")
-            return _coerce_reasoning_level(raw, name=f"{tool_name} reasoning_level")
+            requested = _coerce_reasoning_level(raw, name=f"{tool_name} reasoning_level")
+            if state.reasoning_level is not None:
+                return _min_reasoning_level(requested, state.reasoning_level)
+            return requested
         if self.reasoning_policy is None and state.reasoning_level is None:
             return None
         if state.reasoning_level is not None:

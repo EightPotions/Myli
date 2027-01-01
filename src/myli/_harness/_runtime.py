@@ -36,6 +36,7 @@ from ..contracts import (
     ToolContext,
     ToolOutcome,
     VisualReviewRequest,
+    _min_reasoning_level,
 )
 from ..errors import (
     ConfigurationError,
@@ -500,13 +501,17 @@ class RuntimeMixin:
         if selected is None:
             return state.reasoning_level
         if isinstance(selected, ReasoningLevel):
-            return selected
-        if isinstance(selected, str):
+            resolved = selected
+        elif isinstance(selected, str):
             try:
-                return ReasoningLevel(selected.strip().lower())
+                resolved = ReasoningLevel(selected.strip().lower())
             except ValueError as exc:
                 raise ConfigurationError("reasoning_policy.select() must return ReasoningLevel or None.") from exc
-        raise ConfigurationError("reasoning_policy.select() must return ReasoningLevel or None.")
+        else:
+            raise ConfigurationError("reasoning_policy.select() must return ReasoningLevel or None.")
+        if state.reasoning_level is not None:
+            return _min_reasoning_level(resolved, state.reasoning_level)
+        return resolved
 
     def _prepare_model_messages(
         self,

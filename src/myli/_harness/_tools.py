@@ -23,6 +23,7 @@ from ..contracts import (
     ToolContext,
 )
 from ..errors import (
+    RunLimitExceeded,
     ToolExecutionError,
 )
 from ._helpers import (
@@ -305,6 +306,8 @@ class ToolExecutionMixin:
             )
         except asyncio.CancelledError:
             raise
+        except RunLimitExceeded:
+            raise
         except Exception as exc:
             return _CallExecution(
                 outcome=self._outcome(
@@ -370,6 +373,8 @@ class ToolExecutionMixin:
             if model_size > config.max_result_bytes:
                 raise ValueError(f"model_view result exceeds the {config.max_result_bytes}-byte limit.")
         except asyncio.CancelledError:
+            raise
+        except RunLimitExceeded:
             raise
         except Exception as exc:
             return _CallExecution(

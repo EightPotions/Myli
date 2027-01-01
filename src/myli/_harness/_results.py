@@ -398,7 +398,17 @@ class ResultMixin:
         metadata: _ToolBatchMetadata,
         extra: tuple[ToolOutcome, ...] = (),
     ) -> ToolContext:
-        return ToolContext(
+        tool_context_ref: list[ToolContext] = []
+
+        async def review_images(request: Any, vision_model: Any) -> str | dict[str, Any]:
+            return await self._review_with_trace(
+                request,
+                state=state,
+                context=tool_context_ref[0],
+                vision_model=vision_model,
+            )
+
+        context = ToolContext(
             run_id=state.run_id,
             phase="tool",
             can_edit=state.can_edit,
@@ -424,7 +434,10 @@ class ResultMixin:
             tool_batch_id=metadata.tool_batch_id,
             tool_batch_index=metadata.tool_batch_index,
             tool_batch_size=metadata.tool_batch_size,
+            _vision_reviewer=review_images,
         )
+        tool_context_ref.append(context)
+        return context
 
     def _outcome(
         self,

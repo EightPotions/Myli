@@ -119,8 +119,22 @@ class RuntimeMixin:
         *,
         state: _RunState[TDesign],
         context: ToolContext,
+        vision_model: Any | None = None,
     ) -> str | dict[str, Any]:
-        """Run one internal vision request and retain provider-neutral accounting."""
+        """Run one internal or tool-initiated vision request with run-scoped accounting."""
+
+        target = self.vision_model if vision_model is None else vision_model
+        if target is None:
+            raise ConfigurationError("A vision_model must be configured to review images.")
+        review_fn = getattr(target, "review", None)
+        if callable(review_fn):
+            client = target
+            invoke = review_fn
+        elif callable(target):
+            client = getattr(target, "__self__", target)
+            invoke = target
+        else:
+            raise ConfigurationError("vision_model must implement async review() or be callable.")
 
         index = self._reserve_model_call(state)
         started = time.perf_counter()
@@ -129,27 +143,28 @@ class RuntimeMixin:
         try:
             with _capture_model_metadata() as captured_metadata:
                 review = await asyncio.wait_for(
-                    self.vision_model.review(request),  # type: ignore[union-attr]
+                    invoke(request),
                     timeout=self.limits.vision_timeout_seconds,
                 )
             metadata = getattr(review, "metadata", None)
             if isinstance(metadata, Mapping):
                 captured_metadata.update(metadata)
             validated = _validated_vision_review(review)
-        except BaseException:
+        except BaseException as exc:
             self._record_model_call(
                 state,
                 index=index,
                 step=context.model_step,
                 step_id=context.model_step_id or "",
                 purpose=request.purpose,
-                client=self.vision_model,
+                client=client,
                 metadata=captured_metadata,
                 latency_seconds=time.perf_counter() - started,
                 success=False,
                 retry_count=retry_count,
             )
-            state.vision_retry_pending[request.purpose] = 1
+            if not isinstance(exc, asyncio.CancelledError):
+                state.vision_retry_pending[request.purpose] = 1
             raise
         self._record_model_call(
             state,
@@ -157,7 +172,7 @@ class RuntimeMixin:
             step=context.model_step,
             step_id=context.model_step_id or "",
             purpose=request.purpose,
-            client=self.vision_model,
+            client=client,
             metadata=captured_metadata,
             latency_seconds=time.perf_counter() - started,
             success=True,

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import copy
+from collections import OrderedDict
 from collections.abc import Awaitable, Callable, Mapping, Sequence
 from dataclasses import dataclass, field
 from typing import Any
@@ -13,6 +14,18 @@ from .contracts import RenderedArtifact, ToolContext, VisionModel, VisualReviewI
 
 ArtifactLoader = Callable[[str, ToolContext], Awaitable[RenderedArtifact]]
 ContactSheetBuilder = Callable[[Sequence[str], Sequence[RenderedArtifact]], tuple[tuple[VisualReviewImage, ...], str]]
+_CacheKey = tuple[str, tuple[str, ...], tuple[str, ...], str]
+
+
+async def _gather_cancelling(coroutines: Sequence[Awaitable[Any]]) -> list[Any]:
+    tasks = [asyncio.create_task(coro) for coro in coroutines]
+    try:
+        return list(await asyncio.gather(*tasks))
+    except BaseException:
+        for task in tasks:
+            task.cancel()
+        await asyncio.gather(*tasks, return_exceptions=True)
+        raise
 
 
 @dataclass(slots=True)
@@ -27,9 +40,42 @@ class BatchVisualInspector:
     validate_result: Callable[[Any, Sequence[str]], Mapping[str, Any]]
     max_assets: int = 16
     max_questions: int = 8
+    max_cache_entries: int = 256
     analysis_prompt: str = "Inspect every supplied image. Use these shared questions as guidance:"
     contact_sheet_builder: ContactSheetBuilder | None = None
-    cache: dict[tuple[str, tuple[str, ...], tuple[str, ...], str], dict[str, Any]] = field(default_factory=dict)
+    cache: OrderedDict[_CacheKey, dict[str, Any]] = field(default_factory=OrderedDict)
+    _locks: dict[_CacheKey, asyncio.Lock] = field(default_factory=dict, repr=False, compare=False)
+    _lock_waiters: dict[_CacheKey, int] = field(default_factory=dict, repr=False, compare=False)
+
+    def __post_init__(self) -> None:
+        if (
+            isinstance(self.max_cache_entries, bool)
+            or not isinstance(self.max_cache_entries, int)
+            or self.max_cache_entries < 1
+        ):
+            raise ValueError("max_cache_entries must be a positive integer.")
+        if not isinstance(self.cache, OrderedDict):
+            self.cache = OrderedDict(self.cache)
+
+    def clear_run_cache(self, run_id: str) -> None:
+        """Remove all cached entries belonging to one completed run."""
+
+        stale_keys = [key for key in self.cache if key[0] == run_id]
+        for key in stale_keys:
+            self.cache.pop(key, None)
+
+    def _get_cached(self, key: _CacheKey) -> dict[str, Any] | None:
+        cached = self.cache.get(key)
+        if cached is not None:
+            self.cache.move_to_end(key)
+            return copy.deepcopy(cached)
+        return None
+
+    def _store_cached(self, key: _CacheKey, value: dict[str, Any]) -> None:
+        self.cache[key] = copy.deepcopy(value)
+        self.cache.move_to_end(key)
+        while len(self.cache) > self.max_cache_entries:
+            self.cache.popitem(last=False)
 
     async def inspect(self, arguments: Mapping[str, Any], context: ToolContext) -> dict[str, Any]:
         raw_questions = arguments["questions"]
@@ -51,56 +97,77 @@ class BatchVisualInspector:
         presentation = str(arguments.get("presentation", "separate")).strip()
         if presentation not in {"separate", "contact_sheet"}:
             raise ValueError('presentation must be either "separate" or "contact_sheet".')
-        cache_key = (context.run_id, tuple(refs), tuple(questions), presentation)
-        cached = self.cache.get(cache_key)
+        cache_key: _CacheKey = (context.run_id, tuple(refs), tuple(questions), presentation)
+        cached = self._get_cached(cache_key)
         if cached is not None:
-            return copy.deepcopy(cached)
+            return cached
 
-        artifacts = await asyncio.gather(*(self.load_artifact(ref, context) for ref in refs))
-        if len(artifacts) == 1:
-            images = (VisualReviewImage(artifact=artifacts[0], label=f"Asset: {refs[0]}", detail="original"),)
-            layout_prompt = (
-                "The supplied image is the single requested asset at its original "
-                f"resolution. Its exact ref is {refs[0]}."
-            )
-        elif presentation == "contact_sheet":
-            if self.contact_sheet_builder is None:
-                raise ValueError("Contact sheets are not available for this inspector.")
-            images, layout_prompt = self.contact_sheet_builder(refs, artifacts)
-        else:
-            images = tuple(
-                VisualReviewImage(artifact=artifact, label=f"Asset {index}: {ref}", detail="original")
-                for index, (ref, artifact) in enumerate(zip(refs, artifacts, strict=True), start=1)
-            )
-            layout_prompt = (
-                "The supplied assets must be inspected together in detail. Each is a "
-                "separate original-resolution image in this single vision request. "
-                "Match each image to the exact ref in its label and return inventory "
-                "refs in the supplied order."
-            )
+        lock = self._locks.get(cache_key)
+        if lock is None:
+            lock = asyncio.Lock()
+            self._locks[cache_key] = lock
+        self._lock_waiters[cache_key] = self._lock_waiters.get(cache_key, 0) + 1
+        try:
+            async with lock:
+                cached = self._get_cached(cache_key)
+                if cached is not None:
+                    return cached
 
-        prompt = (
-            layout_prompt
-            + "\n"
-            + self.analysis_prompt
-            + "\n"
-            + "\n".join(f"{index}. {question}" for index, question in enumerate(questions, start=1))
-        )
-        answer = await self.vision_model.review(
-            VisualReviewRequest(
-                images=images,
-                prompt=prompt,
-                system_prompt=self.system_prompt,
-                response_schema=self.response_schema,
-                response_schema_name=self.response_schema_name,
-                purpose="asset_inspection",
-            )
-        )
-        if isinstance(answer, str) and not answer.strip():
-            raise ValueError("The vision model returned an empty answer.")
-        result = dict(self.validate_result(answer, refs))
-        self.cache[cache_key] = copy.deepcopy(result)
-        return result
+                artifacts = await _gather_cancelling([self.load_artifact(ref, context) for ref in refs])
+                if len(artifacts) == 1:
+                    images = (VisualReviewImage(artifact=artifacts[0], label=f"Asset: {refs[0]}", detail="original"),)
+                    layout_prompt = (
+                        "The supplied image is the single requested asset at its original "
+                        f"resolution. Its exact ref is {refs[0]}."
+                    )
+                elif presentation == "contact_sheet":
+                    if self.contact_sheet_builder is None:
+                        raise ValueError("Contact sheets are not available for this inspector.")
+                    images, layout_prompt = self.contact_sheet_builder(refs, artifacts)
+                else:
+                    images = tuple(
+                        VisualReviewImage(artifact=artifact, label=f"Asset {index}: {ref}", detail="original")
+                        for index, (ref, artifact) in enumerate(zip(refs, artifacts, strict=True), start=1)
+                    )
+                    layout_prompt = (
+                        "The supplied assets must be inspected together in detail. Each is a "
+                        "separate original-resolution image in this single vision request. "
+                        "Match each image to the exact ref in its label and return inventory "
+                        "refs in the supplied order."
+                    )
+
+                prompt = (
+                    layout_prompt
+                    + "\n"
+                    + self.analysis_prompt
+                    + "\n"
+                    + "\n".join(f"{index}. {question}" for index, question in enumerate(questions, start=1))
+                )
+                review_request = VisualReviewRequest(
+                    images=images,
+                    prompt=prompt,
+                    system_prompt=self.system_prompt,
+                    response_schema=self.response_schema,
+                    response_schema_name=self.response_schema_name,
+                    purpose="asset_inspection",
+                )
+                review_images = getattr(context, "review_images", None)
+                if callable(review_images):
+                    answer = await review_images(review_request, vision_model=self.vision_model)
+                else:
+                    answer = await self.vision_model.review(review_request)
+                if isinstance(answer, str) and not answer.strip():
+                    raise ValueError("The vision model returned an empty answer.")
+                result = dict(self.validate_result(answer, refs))
+                self._store_cached(cache_key, result)
+                return result
+        finally:
+            remaining = self._lock_waiters.get(cache_key, 1) - 1
+            if remaining <= 0:
+                self._lock_waiters.pop(cache_key, None)
+                self._locks.pop(cache_key, None)
+            else:
+                self._lock_waiters[cache_key] = remaining
 
 
 @dataclass(frozen=True, slots=True)
@@ -148,26 +215,29 @@ class ReferenceRenderComparator:
             prompt += " Answer these additional questions in order:\n" + "\n".join(
                 f"{index}. {question}" for index, question in enumerate(questions, start=1)
             )
-        raw = await self.compare_images(
-            VisualReviewRequest(
-                images=(
-                    VisualReviewImage(artifact=reference, label="Image 1: reference design", detail="original"),
-                    VisualReviewImage(
-                        artifact=rendered,
-                        label=(
-                            "Image 2: rendered reconstruction"
-                            if selected_page is None
-                            else f"Image 2: rendered reconstruction, page {selected_page}"
-                        ),
-                        detail="original",
+        review_request = VisualReviewRequest(
+            images=(
+                VisualReviewImage(artifact=reference, label="Image 1: reference design", detail="original"),
+                VisualReviewImage(
+                    artifact=rendered,
+                    label=(
+                        "Image 2: rendered reconstruction"
+                        if selected_page is None
+                        else f"Image 2: rendered reconstruction, page {selected_page}"
                     ),
+                    detail="original",
                 ),
-                prompt=prompt,
-                system_prompt=self.system_prompt,
-                response_schema=self.response_schema,
-                response_schema_name=self.response_schema_name,
-            )
+            ),
+            prompt=prompt,
+            system_prompt=self.system_prompt,
+            response_schema=self.response_schema,
+            response_schema_name=self.response_schema_name,
         )
+        review_images = getattr(context, "review_images", None)
+        if callable(review_images):
+            raw = await review_images(review_request, vision_model=self.compare_images)
+        else:
+            raw = await self.compare_images(review_request)
         comparison = dict(self.validate_result(raw))
         answers = comparison.get("answers", [])
         actual_numbers = [answer.get("question_number") for answer in answers]

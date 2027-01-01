@@ -822,6 +822,11 @@ class ToolContext:
     tool_batch_index: int | None = None
     tool_batch_size: int | None = None
     rendered_page_artifacts: Mapping[str, Mapping[int, RenderedArtifact]] = field(default_factory=dict)
+    _vision_reviewer: Callable[[VisualReviewRequest, Any], Awaitable[str | dict[str, Any]]] | None = field(
+        default=None,
+        repr=False,
+        compare=False,
+    )
 
     @property
     def successful_tool_outcomes(self) -> tuple[ToolOutcome, ...]:
@@ -839,6 +844,24 @@ class ToolContext:
         if artifact_id not in self.input_artifacts:
             raise KeyError(f"Unknown input artifact: {artifact_id}")
         return await self._input_artifact_resolver(artifact_id)
+
+    async def review_images(
+        self,
+        request: VisualReviewRequest,
+        *,
+        vision_model: VisionModel | Callable[[VisualReviewRequest], Awaitable[Any]] | None = None,
+    ) -> str | dict[str, Any]:
+        """Run a vision review through the active run's model-call tracing and token budget."""
+
+        if self._vision_reviewer is not None:
+            return await self._vision_reviewer(request, vision_model)
+        if vision_model is None:
+            raise ValueError("A vision_model is required when ToolContext is used outside a Myli run.")
+        if callable(getattr(vision_model, "review", None)):
+            return await vision_model.review(request)  # type: ignore[union-attr]
+        if callable(vision_model):
+            return await vision_model(request)
+        raise TypeError("vision_model must implement async review() or be an async callable.")
 
     @property
     def step(self) -> int | None:

@@ -5,17 +5,24 @@ import pytest
 
 from myli import (
     DesignSpec,
+    FailureMode,
     FunctionRenderer,
+    HarnessLimits,
     ImageMessagePart,
+    InputArtifact,
+    LiteLLMVisionModel,
     Message,
     ModelContext,
     ModelProtocolError,
     ModelRequest,
+    ModelResponse,
     Myli,
     ProviderRateLimitError,
     RenderedArtifact,
+    RunLimitExceeded,
     TextMessagePart,
     ToolBudgetContextPolicy,
+    ToolCall,
     ToolDefinition,
     ToolOutcome,
     VisualReviewImage,
@@ -438,3 +445,188 @@ def test_responses_adapters_translate_provider_errors_and_capture_vision_usage()
     assert vision_calls[0].provider == "openai"
     assert result.usage.input_tokens == 50 + 120 + 70
     assert result.usage.output_tokens == 10 + 30 + 15
+
+
+def test_batch_visual_inspector_bounds_cache_deduplicates_and_cancels_siblings() -> None:
+    review_calls = 0
+
+    class SlowReviewer:
+        async def review(self, request):
+            nonlocal review_calls
+            del request
+            review_calls += 1
+            await asyncio.sleep(0.01)
+            return {"ok": True}
+
+    async def load_asset(ref, context):
+        del context
+        return RenderedArtifact(ref.encode(), "image/png")
+
+    inspector = BatchVisualInspector(
+        vision_model=SlowReviewer(),
+        load_artifact=load_asset,
+        response_schema={"type": "object"},
+        response_schema_name="inventory",
+        system_prompt="Inspect.",
+        validate_result=lambda raw, refs: raw,
+        max_cache_entries=2,
+    )
+    args = {"asset_refs": ["a"], "questions": ["Check."]}
+
+    async def run_concurrent() -> tuple[dict, dict]:
+        ctx = SimpleNamespace(run_id="run-1")
+        return await asyncio.gather(inspector.inspect(args, ctx), inspector.inspect(args, ctx))
+
+    first, second = asyncio.run(run_concurrent())
+    assert first == second == {"ok": True}
+    assert review_calls == 1
+
+    asyncio.run(inspector.inspect(args, SimpleNamespace(run_id="run-2")))
+    asyncio.run(inspector.inspect(args, SimpleNamespace(run_id="run-3")))
+    assert [key[0] for key in inspector.cache] == ["run-2", "run-3"]
+    inspector.clear_run_cache("run-2")
+    assert [key[0] for key in inspector.cache] == ["run-3"]
+
+    cancelled = False
+
+    async def cancelling_loader(ref, context):
+        nonlocal cancelled
+        del context
+        if ref == "bad":
+            await asyncio.sleep(0.005)
+            raise RuntimeError("load failed")
+        try:
+            await asyncio.sleep(10)
+        except asyncio.CancelledError:
+            cancelled = True
+            raise
+        return RenderedArtifact(b"slow", "image/png")
+
+    failing_inspector = BatchVisualInspector(
+        vision_model=SlowReviewer(),
+        load_artifact=cancelling_loader,
+        response_schema={"type": "object"},
+        response_schema_name="inventory",
+        system_prompt="Inspect.",
+        validate_result=lambda raw, refs: raw,
+    )
+    with pytest.raises(RuntimeError, match="load failed"):
+        asyncio.run(
+            failing_inspector.inspect(
+                {"asset_refs": ["bad", "slow"], "questions": ["Check."]},
+                SimpleNamespace(run_id="run-cancel"),
+            )
+        )
+    assert cancelled is True
+
+
+def test_tool_context_review_images_traces_comparison_and_enforces_token_budget() -> None:
+    async def vision_completion(**kwargs):
+        del kwargs
+        return {
+            "id": "v-1",
+            "model": "openai/vision",
+            "usage": {"prompt_tokens": 80, "completion_tokens": 20},
+            "choices": [{"message": {"content": '{"answers":[]}'}}],
+        }
+
+    vision = LiteLLMVisionModel(model="openai/vision", completion=vision_completion)
+    comparator = ReferenceRenderComparator(
+        compare_images=vision.review,
+        response_schema={"type": "object", "properties": {"answers": {"type": "array"}}, "required": ["answers"]},
+        response_schema_name="comparison",
+        system_prompt="Compare.",
+        validate_result=lambda raw: raw,
+    )
+
+    class CompareTool:
+        name = "compare_render"
+        description = "Compare render with reference."
+        input_schema = {
+            "type": "object",
+            "properties": {
+                "reference_image_id": {"type": "string"},
+                "render_ref": {"type": "string"},
+            },
+            "required": ["reference_image_id", "render_ref"],
+        }
+        required_capabilities = frozenset()
+        max_calls_per_run = 3
+        timeout_seconds = 5.0
+        max_result_bytes = 10_000
+        failure_mode = FailureMode.RETURN_ERROR
+        parallel_safe = False
+
+        async def execute(self, arguments, context):
+            return await comparator.compare(arguments, context)
+
+    class StubMain:
+        def __init__(self, responses):
+            self._responses = iter(responses)
+
+        async def complete(self, request):
+            del request
+            return next(self._responses)
+
+    async def render(design):
+        del design
+        return RenderedArtifact(b"rendered-png", "image/png")
+
+    spec = DesignSpec[dict](
+        name="poster",
+        schema={"type": "object"},
+        validator=lambda value: value,
+        serializer=lambda value: value,
+    )
+    ref_artifact = InputArtifact(
+        id="ref-1",
+        kind="attached_image",
+        artifact=RenderedArtifact(b"ref-png", "image/png"),
+    )
+
+    def make_responses():
+        return [
+            ModelResponse(
+                tool_calls=(ToolCall(id="r1", name="render_design", arguments={"patch": []}),),
+                metadata={"usage": {"input_tokens": 10, "output_tokens": 5}},
+            ),
+            ModelResponse(
+                tool_calls=(
+                    ToolCall(
+                        id="c1",
+                        name="compare_render",
+                        arguments={"reference_image_id": "ref-1", "render_ref": "render:1"},
+                    ),
+                ),
+                metadata={"usage": {"input_tokens": 10, "output_tokens": 5}},
+            ),
+            ModelResponse(
+                content='{"message":"Compared.","patch":null}',
+                metadata={"usage": {"input_tokens": 10, "output_tokens": 5}},
+            ),
+        ]
+
+    harness = Myli(
+        design_spec=spec,
+        main_model=StubMain(make_responses()),
+        vision_model=vision,
+        renderer=FunctionRenderer(render),
+        tools=[CompareTool()],
+    )
+    result = asyncio.run(harness.run(request="Compare.", design={}, input_artifacts=[ref_artifact]))
+
+    purposes = [call.purpose for call in result.model_calls]
+    assert purposes == ["main", "render_review", "main", "comparison", "main"]
+    assert result.usage.input_tokens == 10 + 80 + 10 + 80 + 10
+    assert result.usage.output_tokens == 5 + 20 + 5 + 20 + 5
+
+    tight_harness = Myli(
+        design_spec=spec,
+        main_model=StubMain(make_responses()),
+        vision_model=vision,
+        renderer=FunctionRenderer(render),
+        tools=[CompareTool()],
+        limits=HarnessLimits(max_total_provider_tokens=150),
+    )
+    with pytest.raises(RunLimitExceeded, match="token budget"):
+        asyncio.run(tight_harness.run(request="Compare.", design={}, input_artifacts=[ref_artifact]))

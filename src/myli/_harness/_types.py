@@ -18,6 +18,8 @@ from ..contracts import (
     InputArtifact,
     ModelCallPurpose,
     ModelCallTrace,
+    ReasoningLevel,
+    ReasoningSetting,
     RenderedArtifact,
     TDesign,
     ToolContext,
@@ -186,6 +188,9 @@ class _RunState(Generic[TDesign]):
     can_edit: bool
     capabilities: frozenset[str]
     started_at: float
+    reasoning_level: ReasoningLevel | None = None
+    render_review_reasoning_level: ReasoningSetting = "auto"
+    asset_inspection_reasoning_level: ReasoningSetting = "auto"
     input_artifacts: dict[str, InputArtifact] = field(default_factory=dict)
     input_artifact_cache: dict[str, RenderedArtifact] = field(default_factory=dict)
     input_artifact_locks: dict[str, asyncio.Lock] = field(default_factory=dict)

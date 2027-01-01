@@ -9,12 +9,18 @@ from collections.abc import Mapping
 from typing import Any
 
 from .._json import canonical_json_dumps, canonical_json_value, strict_json_loads, validate_json_value
-from .._models import _MODEL_METADATA_CAPTURE, _provider_error, _tool_order
+from .._models import (
+    _MODEL_METADATA_CAPTURE,
+    _provider_error,
+    _tool_order,
+    _validated_reasoning_effort_map,
+)
 from ..contracts import (
     ImageMessagePart,
     MessageContent,
     ModelRequest,
     ModelResponse,
+    ReasoningLevel,
     TextMessagePart,
     ToolCall,
     VisualReviewRequest,
@@ -126,7 +132,8 @@ class OpenAIResponsesMainModel:
         client: Any,
         model: str,
         max_tokens: int,
-        reasoning_effort: str | None,
+        reasoning_effort: str | None = None,
+        reasoning_effort_map: Mapping[ReasoningLevel | str, str | None] | None = None,
         max_cached_reasoning_calls: int = 1_024,
     ) -> None:
         if (
@@ -140,6 +147,7 @@ class OpenAIResponsesMainModel:
         self.provider = "openai"
         self.max_tokens = max_tokens
         self.reasoning_effort = reasoning_effort
+        self.reasoning_effort_map = _validated_reasoning_effort_map(reasoning_effort_map)
         self.max_cached_reasoning_calls = max_cached_reasoning_calls
         self._reasoning_by_call_id: OrderedDict[str, list[dict[str, Any]]] = OrderedDict()
 
@@ -191,8 +199,13 @@ class OpenAIResponsesMainModel:
             "store": False,
             "include": ["reasoning.encrypted_content"],
         }
-        if self.reasoning_effort is not None:
-            options["reasoning"] = {"effort": self.reasoning_effort}
+        resolved_effort = (
+            self.reasoning_effort_map[request.reasoning_level]
+            if request.reasoning_level is not None
+            else self.reasoning_effort
+        )
+        if resolved_effort is not None:
+            options["reasoning"] = {"effort": resolved_effort}
         if request.tools:
             options["tools"] = [
                 {
@@ -253,7 +266,8 @@ class OpenAIResponsesVisionModel:
         client: Any,
         model: str,
         max_tokens: int,
-        reasoning_effort: str = "none",
+        reasoning_effort: str | None = "none",
+        reasoning_effort_map: Mapping[ReasoningLevel | str, str | None] | None = None,
         system_prompt: str | None = None,
         strict_schema: bool = False,
     ) -> None:
@@ -262,6 +276,7 @@ class OpenAIResponsesVisionModel:
         self.provider = "openai"
         self.max_tokens = max_tokens
         self.reasoning_effort = reasoning_effort
+        self.reasoning_effort_map = _validated_reasoning_effort_map(reasoning_effort_map)
         self.system_prompt = system_prompt
         self.strict_schema = strict_schema
 
@@ -289,8 +304,14 @@ class OpenAIResponsesVisionModel:
             "model": self.model,
             "input": inputs,
             "max_output_tokens": self.max_tokens,
-            "reasoning": {"effort": self.reasoning_effort},
         }
+        resolved_effort = (
+            self.reasoning_effort_map[request.reasoning_level]
+            if request.reasoning_level is not None
+            else self.reasoning_effort
+        )
+        if resolved_effort is not None:
+            options["reasoning"] = {"effort": resolved_effort}
         if request.response_schema is not None:
             options["text"] = {
                 "format": {

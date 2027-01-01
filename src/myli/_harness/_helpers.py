@@ -9,7 +9,7 @@ from collections.abc import Mapping, Sequence
 from typing import Any
 
 from .._json import canonical_json_dumps, canonical_json_value, validate_json_value
-from ..contracts import Asset, FailureMode
+from ..contracts import Asset, FailureMode, ReasoningLevel, ReasoningSetting
 from ..errors import ConfigurationError, ToolExecutionError
 
 
@@ -86,6 +86,31 @@ def _coerce_failure_mode(value: Any, *, name: str) -> FailureMode:
         return value if isinstance(value, FailureMode) else FailureMode(value)
     except (TypeError, ValueError) as exc:
         raise ConfigurationError(f"{name} failure_mode must be return_error or raise.") from exc
+
+
+def _coerce_reasoning_level_config(value: Any, *, name: str) -> ReasoningLevel:
+    if isinstance(value, ReasoningLevel):
+        return value
+    if isinstance(value, str):
+        try:
+            return ReasoningLevel(value.strip().lower())
+        except ValueError as exc:
+            raise ConfigurationError(f"{name} must be off, fast, or deep.") from exc
+    raise ConfigurationError(f"{name} must be off, fast, or deep.")
+
+
+def _coerce_reasoning_setting(value: Any, *, name: str) -> ReasoningSetting:
+    if isinstance(value, ReasoningLevel):
+        return value
+    if isinstance(value, str):
+        normalized = value.strip().lower()
+        if normalized == "auto":
+            return "auto"
+        try:
+            return ReasoningLevel(normalized)
+        except ValueError as exc:
+            raise ConfigurationError(f"{name} must be auto, off, fast, or deep.") from exc
+    raise ConfigurationError(f"{name} must be auto, off, fast, or deep.")
 
 
 def _serialize_tool_result(value: Any) -> tuple[Any, int]:

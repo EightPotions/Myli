@@ -16,9 +16,11 @@ from myli import (
     CandidateContext,
     ConfigurationError,
     DefaultModelContextPolicy,
+    DefaultReasoningPolicy,
     Defer,
     DesignSpec,
     FailureMode,
+    FixedReasoningPolicy,
     HarnessLimits,
     ImageMessagePart,
     InputArtifact,
@@ -33,6 +35,8 @@ from myli import (
     ProviderConnectionError,
     ProviderError,
     ProviderRateLimitError,
+    ReasoningContext,
+    ReasoningLevel,
     RenderedArtifact,
     RunLimitExceeded,
     ToolCall,
@@ -2679,10 +2683,31 @@ def test_patch_schemas_do_not_embed_the_complete_design_schema() -> None:
     )
 
     render_schema = harness._tool_definitions[0].input_schema
-    assert set(render_schema["properties"]) == {"base_render_ref", "patch", "questions", "page_numbers"}
+    assert set(render_schema["properties"]) == {
+        "base_render_ref",
+        "patch",
+        "questions",
+        "page_numbers",
+        "reasoning_level",
+    }
     assert render_schema["properties"]["page_numbers"]["maxItems"] == 4
     assert render_schema["properties"]["questions"]["maxItems"] == 8
+    assert render_schema["properties"]["reasoning_level"]["enum"] == ["off", "fast", "deep"]
     assert "$defs" not in render_schema
+
+    fixed_harness = Myli(
+        main_model=FakeMainAgent([]),
+        vision_model=FakeVisionAgent(),
+        design_spec=spec,
+        renderer=FakeRenderer(),
+        render_review_reasoning_level=ReasoningLevel.OFF,
+    )
+    assert set(fixed_harness._tool_definitions[0].input_schema["properties"]) == {
+        "base_render_ref",
+        "patch",
+        "questions",
+        "page_numbers",
+    }
     commit_schema = harness._tool_definitions[1].input_schema
     assert commit_schema == {
         "type": "object",
@@ -3804,3 +3829,247 @@ def test_visible_lazy_input_artifacts_load_concurrently_in_order() -> None:
     assert isinstance(parts, tuple)
     labels = [part.label for part in parts if isinstance(part, ImageMessagePart)]
     assert labels == ["Input artifact: first", "Input artifact: second"]
+
+
+def test_default_reasoning_policy_adapts_across_simple_multi_render_commit_and_validation_retry() -> None:
+    first_patch = [{"op": "replace", "path": "/background", "value": "#111111"}]
+    second_patch = [{"op": "replace", "path": "/background", "value": "#222222"}]
+    model = FakeMainAgent(
+        [
+            # Step 0: simple request -> FAST
+            ModelResponse(tool_calls=(ToolCall(id="r1", name="render_design", arguments={"patch": first_patch}),)),
+            # Step 1: 1 render -> FAST
+            ModelResponse(tool_calls=(ToolCall(id="r2", name="render_design", arguments={"patch": second_patch}),)),
+            # Step 2: 2 renders -> escalates to DEEP
+            ModelResponse(tool_calls=(ToolCall(id="c1", name="commit_render", arguments={"render_ref": "render:2"}),)),
+            # Step 3: committed render -> drops back to FAST, returns conflicting patch (validation error)
+            ModelResponse(
+                content=json.dumps(
+                    {
+                        "message": "Conflict.",
+                        "patch": [{"op": "replace", "path": "/background", "value": "#333333"}],
+                    }
+                )
+            ),
+            # Step 4: validation retry -> escalates to DEEP
+            ModelResponse(content=json.dumps({"message": "Final.", "patch": None})),
+        ]
+    )
+    harness = Myli(
+        main_model=model,
+        vision_model=FakeVisionAgent(),
+        design_spec=DESIGN_SPEC,
+        renderer=FakeRenderer(),
+    )
+
+    result = asyncio.run(harness.run(request="Darken the background.", design=CURRENT_DESIGN, can_edit=True))
+
+    assert result.message == "Final."
+    assert [req.reasoning_level for req in model.requests] == [
+        ReasoningLevel.FAST,
+        ReasoningLevel.FAST,
+        ReasoningLevel.DEEP,
+        ReasoningLevel.FAST,
+        ReasoningLevel.DEEP,
+    ]
+    main_calls = [call for call in result.model_calls if call.purpose == "main"]
+    assert [call.reasoning_level for call in main_calls] == [
+        ReasoningLevel.FAST,
+        ReasoningLevel.FAST,
+        ReasoningLevel.DEEP,
+        ReasoningLevel.FAST,
+        ReasoningLevel.DEEP,
+    ]
+    assert main_calls[0].to_dict()["reasoning_level"] == "fast"
+
+
+def test_top_level_reasoning_level_and_custom_policy_control_main_model_requests() -> None:
+    complex_request = "Redesign the layout with detailed hierarchy, spacing, typography, and contrast. " * 10
+    model_complex = FakeMainAgent(
+        [
+            ModelResponse(content=json.dumps({"message": "Planned.", "patch": None})),
+            ModelResponse(content=json.dumps({"message": "Planned fast.", "patch": None})),
+        ]
+    )
+    harness_default = Myli(main_model=model_complex, design_spec=DESIGN_SPEC)
+    asyncio.run(harness_default.run(request=complex_request, design=CURRENT_DESIGN))
+    assert model_complex.requests[0].reasoning_level == ReasoningLevel.DEEP
+
+    model_capped = FakeMainAgent(
+        [
+            ModelResponse(content=json.dumps({"message": "Bad", "patch": None, "extra": True})),
+            ModelResponse(content=json.dumps({"message": "Ok", "patch": None})),
+        ]
+    )
+    harness_capped = Myli(
+        main_model=model_capped,
+        design_spec=DESIGN_SPEC,
+        reasoning_level=ReasoningLevel.OFF,
+    )
+    asyncio.run(harness_capped.run(request=complex_request, design=CURRENT_DESIGN))
+    assert [req.reasoning_level for req in model_capped.requests] == [ReasoningLevel.OFF, ReasoningLevel.OFF]
+
+    model_override = FakeMainAgent([ModelResponse(content=json.dumps({"message": "Ok", "patch": None}))])
+    asyncio.run(
+        harness_default.run(
+            request=complex_request,
+            design=CURRENT_DESIGN,
+            reasoning_level=ReasoningLevel.FAST,
+        )
+    )
+    assert model_complex.requests[-1].reasoning_level == ReasoningLevel.FAST
+
+    class StepPolicy:
+        def select(self, context: ReasoningContext) -> ReasoningLevel:
+            return ReasoningLevel.OFF if context.step == 0 else ReasoningLevel.DEEP
+
+    harness_fixed = Myli(
+        main_model=model_override,
+        design_spec=DESIGN_SPEC,
+        reasoning_policy=FixedReasoningPolicy(ReasoningLevel.DEEP),
+    )
+    asyncio.run(harness_fixed.run(request="Short.", design=CURRENT_DESIGN))
+    assert model_override.requests[0].reasoning_level == ReasoningLevel.DEEP
+
+    model_custom = FakeMainAgent([ModelResponse(content=json.dumps({"message": "Custom.", "patch": None}))])
+    harness_custom = Myli(
+        main_model=model_custom,
+        design_spec=DESIGN_SPEC,
+        reasoning_policy=StepPolicy(),
+    )
+    asyncio.run(harness_custom.run(request="Short.", design=CURRENT_DESIGN))
+    assert model_custom.requests[0].reasoning_level == ReasoningLevel.OFF
+    assert isinstance(harness_default.reasoning_policy, DefaultReasoningPolicy)
+
+
+def test_sub_call_reasoning_level_can_be_auto_chosen_by_agent_or_user_configured() -> None:
+    vision_requests: list[VisualReviewRequest] = []
+
+    class RecordingVision:
+        async def review(self, request: VisualReviewRequest) -> str:
+            vision_requests.append(request)
+            return "Reviewed."
+
+    photo = Asset(
+        id="photo-1",
+        uri="asset://photo-1",
+        kind="photo",
+        preview=RenderedArtifact(b"preview-png", "image/png"),
+    )
+    library = FakeSearch("library", [photo])
+
+    def inspect_with_choice(request: ModelRequest) -> ModelResponse:
+        ref = searched_asset_ref(request, source="library", asset_id="photo-1")
+        return ModelResponse(
+            tool_calls=(
+                ToolCall(
+                    id="inspect-agent-deep",
+                    name="inspect_asset",
+                    arguments={"asset_ref": ref, "reasoning_level": "deep"},
+                ),
+                ToolCall(
+                    id="render-agent-off",
+                    name="render_design",
+                    arguments={"patch": [], "reasoning_level": "off"},
+                ),
+                ToolCall(
+                    id="render-auto-default",
+                    name="render_design",
+                    arguments={"patch": [], "questions": ["Is contrast strong?"]},
+                ),
+            )
+        )
+
+    model = FakeMainAgent(
+        [
+            ModelResponse(
+                tool_calls=(ToolCall(id="search-1", name="search_assets_library", arguments={"query": "photo"}),)
+            ),
+            inspect_with_choice,
+            ModelResponse(content=json.dumps({"message": "Done.", "patch": None})),
+        ]
+    )
+    harness = Myli(
+        main_model=model,
+        vision_model=RecordingVision(),
+        design_spec=DESIGN_SPEC,
+        renderer=FakeRenderer(),
+        asset_search_providers=[library],
+    )
+
+    result = asyncio.run(harness.run(request="Inspect and render.", design=CURRENT_DESIGN))
+
+    assert result.message == "Done."
+    assert [req.reasoning_level for req in vision_requests] == [
+        ReasoningLevel.DEEP,
+        ReasoningLevel.OFF,
+        ReasoningLevel.DEEP,
+    ]
+    vision_traces = [call for call in result.model_calls if call.purpose != "main"]
+    assert [call.reasoning_level for call in vision_traces] == [
+        ReasoningLevel.DEEP,
+        ReasoningLevel.OFF,
+        ReasoningLevel.DEEP,
+    ]
+
+    # When user configures fixed sub-call reasoning levels, agent overrides are rejected and omitted from schema.
+    vision_requests.clear()
+    fixed_model = FakeMainAgent(
+        [
+            ModelResponse(
+                tool_calls=(
+                    ToolCall(
+                        id="render-override",
+                        name="render_design",
+                        arguments={"patch": [], "reasoning_level": "deep"},
+                    ),
+                    ToolCall(
+                        id="render-fixed",
+                        name="render_design",
+                        arguments={"patch": []},
+                    ),
+                )
+            ),
+            ModelResponse(content=json.dumps({"message": "Fixed.", "patch": None})),
+        ]
+    )
+    fixed_harness = Myli(
+        main_model=fixed_model,
+        vision_model=RecordingVision(),
+        design_spec=DESIGN_SPEC,
+        renderer=FakeRenderer(),
+        render_review_reasoning_level=ReasoningLevel.OFF,
+    )
+    fixed_result = asyncio.run(fixed_harness.run(request="Render.", design=CURRENT_DESIGN))
+
+    render_tool = next(tool for tool in fixed_model.requests[0].tools if tool.name == "render_design")
+    assert "reasoning_level" not in render_tool.input_schema["properties"]
+    assert fixed_result.tool_outcomes[0].status == "rejected"
+    assert "cannot be overridden" in (fixed_result.tool_outcomes[0].message or "")
+    assert fixed_result.tool_outcomes[1].succeeded
+    assert vision_requests[0].reasoning_level == ReasoningLevel.OFF
+
+    # Per-run override switches render_design back to fixed FAST on an auto-configured harness.
+    vision_requests.clear()
+    per_run_model = FakeMainAgent(
+        [
+            ModelResponse(tool_calls=(ToolCall(id="r-run", name="render_design", arguments={"patch": []}),)),
+            ModelResponse(content=json.dumps({"message": "Overridden.", "patch": None})),
+        ]
+    )
+    per_run_harness = Myli(
+        main_model=per_run_model,
+        vision_model=RecordingVision(),
+        design_spec=DESIGN_SPEC,
+        renderer=FakeRenderer(),
+    )
+    asyncio.run(
+        per_run_harness.run(
+            request="Render.",
+            design=CURRENT_DESIGN,
+            render_review_reasoning_level=ReasoningLevel.FAST,
+        )
+    )
+    per_run_render_tool = next(tool for tool in per_run_model.requests[0].tools if tool.name == "render_design")
+    assert "reasoning_level" not in per_run_render_tool.input_schema["properties"]
+    assert vision_requests[0].reasoning_level == ReasoningLevel.FAST

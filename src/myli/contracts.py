@@ -27,6 +27,38 @@ ModelCallPurpose = Literal["main", "render_review", "asset_inspection", "compari
 ImageDetail = Literal["auto", "low", "high", "original"]
 
 
+class ReasoningLevel(str, Enum):
+    """Provider-neutral reasoning effort for one model request."""
+
+    OFF = "off"
+    FAST = "fast"
+    DEEP = "deep"
+
+
+ReasoningSetting = ReasoningLevel | Literal["auto"]
+
+_REASONING_RANK: dict[ReasoningLevel, int] = {
+    ReasoningLevel.OFF: 0,
+    ReasoningLevel.FAST: 1,
+    ReasoningLevel.DEEP: 2,
+}
+
+
+def _coerce_reasoning_level(value: Any, *, name: str) -> ReasoningLevel:
+    if isinstance(value, ReasoningLevel):
+        return value
+    if isinstance(value, str):
+        try:
+            return ReasoningLevel(value.strip().lower())
+        except ValueError as exc:
+            raise ValueError(f"{name} must be one of off, fast, or deep.") from exc
+    raise TypeError(f"{name} must be a ReasoningLevel or string.")
+
+
+def _min_reasoning_level(left: ReasoningLevel, right: ReasoningLevel) -> ReasoningLevel:
+    return left if _REASONING_RANK[left] <= _REASONING_RANK[right] else right
+
+
 @dataclass(frozen=True, slots=True)
 class ToolCall:
     """A provider-neutral tool call requested by a model."""
@@ -123,13 +155,20 @@ class ModelRequest:
     messages: tuple[Message, ...]
     tools: tuple[ToolDefinition, ...]
     output_schema: Mapping[str, Any]
+    reasoning_level: ReasoningLevel | None = None
 
     def __post_init__(self) -> None:
         messages = tuple(self.messages)
         tools = tuple(self.tools)
+        reasoning_level = (
+            None
+            if self.reasoning_level is None
+            else _coerce_reasoning_level(self.reasoning_level, name="ModelRequest.reasoning_level")
+        )
         object.__setattr__(self, "messages", messages)
         object.__setattr__(self, "tools", tools)
         object.__setattr__(self, "output_schema", canonical_json_value(self.output_schema))
+        object.__setattr__(self, "reasoning_level", reasoning_level)
 
 
 @dataclass(frozen=True, slots=True)
@@ -170,6 +209,7 @@ class ModelCallTrace:
     index: int | None = None
     cache_write_tokens: int | None = None
     cache_hit: bool | None = None
+    reasoning_level: ReasoningLevel | None = None
 
     @property
     def total_tokens(self) -> int | None:
@@ -207,6 +247,7 @@ class ModelCallTrace:
             "cache_write_tokens": self.cache_write_tokens,
             "cache_hit": self.cache_hit,
             "reasoning_tokens": self.reasoning_tokens,
+            "reasoning_level": self.reasoning_level.value if self.reasoning_level is not None else None,
         }
 
 
@@ -448,6 +489,120 @@ def _contains_unresolved_high_severity(value: Any) -> bool:
     return False
 
 
+@dataclass(frozen=True, slots=True)
+class ReasoningContext:
+    """Immutable per-step run state available to a reasoning policy."""
+
+    run_id: str
+    request: str
+    step: int
+    step_id: str
+    can_edit: bool
+    capabilities: frozenset[str]
+    tool_outcomes: tuple[ToolOutcome, ...]
+    render_count: int = 0
+    has_committed_render: bool = False
+    validation_failures: tuple[str, ...] = ()
+    protocol_failures: tuple[str, ...] = ()
+    input_artifact_count: int = 0
+    max_level: ReasoningLevel | None = None
+
+
+@runtime_checkable
+class ReasoningPolicy(Protocol):
+    """Select a provider-neutral reasoning level before every main-model step."""
+
+    def select(self, context: ReasoningContext) -> ReasoningLevel | None:
+        """Return a synchronous ReasoningLevel, or None to use the model default."""
+
+
+@dataclass(frozen=True, slots=True)
+class FixedReasoningPolicy:
+    """Always select one configured reasoning level (respecting any run ceiling)."""
+
+    level: ReasoningLevel
+
+    def __post_init__(self) -> None:
+        object.__setattr__(self, "level", _coerce_reasoning_level(self.level, name="FixedReasoningPolicy.level"))
+
+    def select(self, context: ReasoningContext) -> ReasoningLevel:
+        if context.max_level is not None:
+            return _min_reasoning_level(self.level, context.max_level)
+        return self.level
+
+
+@dataclass(frozen=True, slots=True)
+class DefaultReasoningPolicy:
+    """Adaptive provider-neutral reasoning policy for main-model steps.
+
+    Starts simple requests in ``base_level`` (default ``FAST``), escalates to
+    ``escalated_level`` (default ``DEEP``) on complex initial requests,
+    multiple renders, unresolved high-severity visual findings, failed tool
+    steps, or validation/protocol retries, and returns to ``routine_level``
+    (default ``FAST``) for routine tool selection and final acknowledgement
+    after ``commit_render``.
+    """
+
+    base_level: ReasoningLevel = ReasoningLevel.FAST
+    escalated_level: ReasoningLevel = ReasoningLevel.DEEP
+    routine_level: ReasoningLevel = ReasoningLevel.FAST
+    escalate_after_renders: int = 2
+    complex_request_chars: int = 400
+
+    def __post_init__(self) -> None:
+        object.__setattr__(self, "base_level", _coerce_reasoning_level(self.base_level, name="base_level"))
+        object.__setattr__(
+            self,
+            "escalated_level",
+            _coerce_reasoning_level(self.escalated_level, name="escalated_level"),
+        )
+        object.__setattr__(self, "routine_level", _coerce_reasoning_level(self.routine_level, name="routine_level"))
+        if (
+            isinstance(self.escalate_after_renders, bool)
+            or not isinstance(self.escalate_after_renders, int)
+            or self.escalate_after_renders < 1
+        ):
+            raise ValueError("escalate_after_renders must be a positive integer.")
+        if (
+            isinstance(self.complex_request_chars, bool)
+            or not isinstance(self.complex_request_chars, int)
+            or self.complex_request_chars < 1
+        ):
+            raise ValueError("complex_request_chars must be a positive integer.")
+
+    def select(self, context: ReasoningContext) -> ReasoningLevel:
+        if context.validation_failures or context.protocol_failures:
+            selected = self.escalated_level
+        elif context.has_committed_render:
+            selected = self.routine_level
+        elif context.render_count >= self.escalate_after_renders:
+            selected = self.escalated_level
+        elif self._latest_render_has_high_severity(context.tool_outcomes):
+            selected = self.escalated_level
+        elif context.step == 0 and (
+            len(context.request) >= self.complex_request_chars or context.input_artifact_count > 1
+        ):
+            selected = self.escalated_level
+        elif context.tool_outcomes and not context.tool_outcomes[-1].succeeded:
+            selected = self.escalated_level
+        else:
+            selected = self.base_level
+
+        if context.max_level is not None:
+            return _min_reasoning_level(selected, context.max_level)
+        return selected
+
+    @staticmethod
+    def _latest_render_has_high_severity(outcomes: Sequence[ToolOutcome]) -> bool:
+        for outcome in reversed(outcomes):
+            if outcome.tool_name != "render_design" or not outcome.succeeded:
+                continue
+            if isinstance(outcome.result, Mapping):
+                return _contains_unresolved_high_severity(outcome.result.get("visual_review"))
+            return False
+        return False
+
+
 @runtime_checkable
 class MainModel(Protocol):
     """Injectable main-model client."""
@@ -504,6 +659,7 @@ class VisualReviewRequest:
     response_schema: Mapping[str, Any] | None = field(default=None, compare=False)
     response_schema_name: str = "visual_review"
     purpose: ModelCallPurpose = "comparison"
+    reasoning_level: ReasoningLevel | None = None
 
     def __post_init__(self) -> None:
         images = tuple(self.images)
@@ -532,6 +688,12 @@ class VisualReviewRequest:
             except SchemaError as exc:
                 raise ValueError(f"VisualReviewRequest.response_schema is invalid: {exc.message}") from exc
 
+        reasoning_level = (
+            None
+            if self.reasoning_level is None
+            else _coerce_reasoning_level(self.reasoning_level, name="VisualReviewRequest.reasoning_level")
+        )
+
         object.__setattr__(self, "images", images)
         object.__setattr__(self, "prompt", self.prompt.strip())
         if self.system_prompt is not None:
@@ -542,6 +704,7 @@ class VisualReviewRequest:
             self.response_schema_name.strip(),
         )
         object.__setattr__(self, "response_schema", schema)
+        object.__setattr__(self, "reasoning_level", reasoning_level)
 
 
 @runtime_checkable

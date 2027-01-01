@@ -22,6 +22,7 @@ from myli import (
     ProviderError,
     ProviderRateLimitError,
     ProviderTimeoutError,
+    ReasoningLevel,
     RenderedArtifact,
     TextMessagePart,
     ToolCall,
@@ -763,3 +764,57 @@ def test_rendered_artifact_caches_base64_encoding_across_model_steps(monkeypatch
 
     replaced = replace(input_image.artifact, data=b"different-bytes")  # type: ignore[arg-type]
     assert replaced.data_url() != input_image.artifact.data_url()  # type: ignore[union-attr]
+
+
+def test_litellm_adapters_map_per_request_reasoning_level() -> None:
+    main_calls = []
+    vision_calls = []
+
+    async def main_completion(**kwargs):
+        main_calls.append(kwargs)
+        return {"choices": [{"message": {"content": '{"message":"Ok.","patch":null}'}}]}
+
+    async def vision_completion(**kwargs):
+        vision_calls.append(kwargs)
+        return {"choices": [{"message": {"content": "Balanced."}}]}
+
+    main = LiteLLMMainModel(
+        model="openai/test",
+        options={"reasoning_effort": "medium"},
+        reasoning_effort_map={ReasoningLevel.OFF: None, ReasoningLevel.FAST: "low", ReasoningLevel.DEEP: "high"},
+        completion=main_completion,
+    )
+    vision = LiteLLMVisionModel(
+        model="openai/vision",
+        completion=vision_completion,
+    )
+
+    for level in (None, ReasoningLevel.OFF, ReasoningLevel.FAST, ReasoningLevel.DEEP):
+        asyncio.run(
+            main.complete(
+                ModelRequest(
+                    messages=(Message(role="user", content="Hi"),),
+                    tools=(),
+                    output_schema={"type": "object"},
+                    reasoning_level=level,
+                )
+            )
+        )
+
+    assert main_calls[0]["reasoning_effort"] == "medium"
+    assert "reasoning_effort" not in main_calls[1]
+    assert main_calls[2]["reasoning_effort"] == "low"
+    assert main_calls[3]["reasoning_effort"] == "high"
+
+    for level in (ReasoningLevel.OFF, ReasoningLevel.FAST, ReasoningLevel.DEEP):
+        asyncio.run(
+            vision.review(
+                VisualReviewRequest(
+                    images=(VisualReviewImage(RenderedArtifact(b"png")),),
+                    prompt="Review.",
+                    reasoning_level=level,
+                )
+            )
+        )
+
+    assert [call["reasoning_effort"] for call in vision_calls] == ["none", "low", "high"]

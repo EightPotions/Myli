@@ -18,12 +18,16 @@ from .._models import (
 from ..budgets import ToolBudgetContextPolicy
 from ..contracts import (
     DefaultModelContextPolicy,
+    DefaultReasoningPolicy,
     EventHandler,
+    FixedReasoningPolicy,
     ImageMessagePart,
     Message,
     ModelCallPurpose,
     ModelCallTrace,
     ModelContext,
+    ReasoningContext,
+    ReasoningLevel,
     RunEvent,
     StepHandler,
     StepTrace,
@@ -188,6 +192,7 @@ class RuntimeMixin:
                     latency_seconds=time.perf_counter() - started,
                     success=False,
                     retry_count=retry_count,
+                    reasoning_level=request.reasoning_level,
                 )
                 if not isinstance(exc, asyncio.CancelledError):
                     state.vision_retry_pending[request.purpose] = 1
@@ -209,6 +214,7 @@ class RuntimeMixin:
                 latency_seconds=time.perf_counter() - started,
                 success=True,
                 retry_count=retry_count,
+                reasoning_level=request.reasoning_level,
             )
             state.vision_retry_pending[request.purpose] = 0
             return validated
@@ -234,6 +240,7 @@ class RuntimeMixin:
         latency_seconds: float,
         success: bool,
         retry_count: int,
+        reasoning_level: ReasoningLevel | None = None,
     ) -> None:
         usage = metadata.get("usage")
         usage = usage if isinstance(usage, Mapping) else {}
@@ -302,6 +309,7 @@ class RuntimeMixin:
             cached_tokens=cached_tokens,
             cache_write_tokens=cache_write_tokens,
             cache_hit=reported_cache_hit,
+            reasoning_level=reasoning_level,
             reasoning_tokens=_usage_token_count(
                 usage,
                 "reasoning_tokens",
@@ -427,6 +435,8 @@ class RuntimeMixin:
             raise ConfigurationError("main_model must implement async complete().")
         if not callable(getattr(self.model_context_policy, "prepare", None)):
             raise ConfigurationError("model_context_policy must implement prepare().")
+        if not callable(getattr(self.reasoning_policy, "select", None)):
+            raise ConfigurationError("reasoning_policy must implement select().")
         if self.vision_model is not None and not callable(getattr(self.vision_model, "review", None)):
             raise ConfigurationError("vision_model must implement async review().")
         if self.renderer is not None and not callable(getattr(self.renderer, "render", None)):
@@ -439,6 +449,53 @@ class RuntimeMixin:
         for policy in self.candidate_policies:
             if not callable(policy) and not callable(getattr(policy, "validate", None)):
                 raise ConfigurationError("Candidate policies must be callable or implement validate().")
+
+    def _select_reasoning_level(
+        self,
+        state: _RunState[TDesign],
+        *,
+        step: int,
+        step_id: str,
+        validation_failures: Sequence[str],
+        protocol_failures: Sequence[str],
+    ) -> ReasoningLevel | None:
+        trusted_policy = type(self.reasoning_policy) in {
+            DefaultReasoningPolicy,
+            FixedReasoningPolicy,
+        }
+        context = ReasoningContext(
+            run_id=state.run_id,
+            request=state.request,
+            step=step,
+            step_id=step_id,
+            can_edit=state.can_edit,
+            capabilities=state.capabilities,
+            tool_outcomes=tuple(state.outcomes) if trusted_policy else copy.deepcopy(tuple(state.outcomes)),
+            render_count=state.render_calls,
+            has_committed_render=state.committed_render is not None,
+            validation_failures=tuple(validation_failures),
+            protocol_failures=tuple(protocol_failures),
+            input_artifact_count=len(state.input_artifacts),
+            max_level=state.reasoning_level,
+        )
+        try:
+            selected = self.reasoning_policy.select(context)
+        except Exception as exc:
+            raise ConfigurationError("reasoning_policy.select() failed.") from exc
+        if inspect.isawaitable(selected):
+            if inspect.iscoroutine(selected):
+                selected.close()
+            raise ConfigurationError("reasoning_policy.select() must be synchronous.")
+        if selected is None:
+            return state.reasoning_level
+        if isinstance(selected, ReasoningLevel):
+            return selected
+        if isinstance(selected, str):
+            try:
+                return ReasoningLevel(selected.strip().lower())
+            except ValueError as exc:
+                raise ConfigurationError("reasoning_policy.select() must return ReasoningLevel or None.") from exc
+        raise ConfigurationError("reasoning_policy.select() must return ReasoningLevel or None.")
 
     def _prepare_model_messages(
         self,

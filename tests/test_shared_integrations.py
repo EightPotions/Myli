@@ -18,6 +18,7 @@ from myli import (
     ModelResponse,
     Myli,
     ProviderRateLimitError,
+    ReasoningLevel,
     RenderedArtifact,
     RunLimitExceeded,
     TextMessagePart,
@@ -713,3 +714,116 @@ def test_budget_policy_appends_at_tail_ignores_rejected_calls_and_does_not_fake_
     )
     asyncio.run(stable_harness.run(request="Inspect.", design={}))
     assert "retrieve_evidence" in {tool.name for tool in stable_requests[0].tools}
+
+
+def test_responses_adapters_and_visual_helpers_support_per_request_reasoning_level() -> None:
+    main_calls = []
+    vision_calls = []
+
+    async def main_create(**options):
+        main_calls.append(options)
+        return SimpleNamespace(output=[], output_text='{"message":"Ok.","patch":null}', id="r1", model="test")
+
+    async def vision_create(**options):
+        vision_calls.append(options)
+        return SimpleNamespace(output_text='{"answers":[]}', id="v1", model="vision-test")
+
+    main = OpenAIResponsesMainModel(
+        client=SimpleNamespace(responses=SimpleNamespace(create=main_create)),
+        model="test",
+        max_tokens=100,
+        reasoning_effort="medium",
+    )
+    vision = OpenAIResponsesVisionModel(
+        client=SimpleNamespace(responses=SimpleNamespace(create=vision_create)),
+        model="vision-test",
+        max_tokens=100,
+        reasoning_effort="none",
+    )
+
+    user = Message(role="user", content="Hi")
+    for level in (None, ReasoningLevel.OFF, ReasoningLevel.FAST, ReasoningLevel.DEEP):
+        asyncio.run(main.complete(ModelRequest((user,), (), {"type": "object"}, reasoning_level=level)))
+    assert [call["reasoning"]["effort"] for call in main_calls] == ["medium", "none", "low", "high"]
+
+    for level in (None, ReasoningLevel.FAST, ReasoningLevel.DEEP):
+        asyncio.run(
+            vision.review(
+                VisualReviewRequest(
+                    images=(VisualReviewImage(RenderedArtifact(b"png")),),
+                    prompt="Review.",
+                    reasoning_level=level,
+                )
+            )
+        )
+    assert [call["reasoning"]["effort"] for call in vision_calls] == ["none", "low", "high"]
+
+    recorded_requests: list[VisualReviewRequest] = []
+
+    class CaptureVision:
+        async def review(self, request: VisualReviewRequest):
+            recorded_requests.append(request)
+            return {"ok": True}
+
+    async def load_asset(ref, context):
+        del context
+        return RenderedArtifact(ref.encode(), "image/png")
+
+    auto_inspector = BatchVisualInspector(
+        vision_model=CaptureVision(),
+        load_artifact=load_asset,
+        response_schema={"type": "object"},
+        response_schema_name="inv",
+        system_prompt="Inspect.",
+        validate_result=lambda raw, refs: raw,
+    )
+    ctx = SimpleNamespace(run_id="r-1")
+    asyncio.run(auto_inspector.inspect({"asset_refs": ["a"], "questions": ["Q?"], "reasoning_level": "fast"}, ctx))
+    asyncio.run(auto_inspector.inspect({"asset_refs": ["a"], "questions": ["Q?"], "reasoning_level": "deep"}, ctx))
+    assert [req.reasoning_level for req in recorded_requests] == [ReasoningLevel.FAST, ReasoningLevel.DEEP]
+
+    fixed_inspector = BatchVisualInspector(
+        vision_model=CaptureVision(),
+        load_artifact=load_asset,
+        response_schema={"type": "object"},
+        response_schema_name="inv",
+        system_prompt="Inspect.",
+        validate_result=lambda raw, refs: raw,
+        reasoning_level=ReasoningLevel.OFF,
+    )
+    with pytest.raises(ValueError, match="cannot be overridden"):
+        asyncio.run(
+            fixed_inspector.inspect({"asset_refs": ["a"], "questions": ["Q?"], "reasoning_level": "deep"}, ctx)
+        )
+    asyncio.run(fixed_inspector.inspect({"asset_refs": ["a"], "questions": ["Q?"]}, ctx))
+    assert recorded_requests[-1].reasoning_level == ReasoningLevel.OFF
+
+    comp_requests: list[VisualReviewRequest] = []
+
+    async def compare_images(request: VisualReviewRequest):
+        comp_requests.append(request)
+        return {"answers": []}
+
+    async def load_input(ref):
+        del ref
+        return RenderedArtifact(b"ref", "image/png")
+
+    comp_ctx = SimpleNamespace(
+        input_artifacts={"ref": SimpleNamespace(kind="attached_image")},
+        rendered_artifacts={"render:1": RenderedArtifact(b"ren", "image/png")},
+        rendered_page_artifacts={},
+        load_input_artifact=load_input,
+    )
+    comparator = ReferenceRenderComparator(
+        compare_images=compare_images,
+        response_schema={"type": "object"},
+        response_schema_name="cmp",
+        system_prompt="Compare.",
+        validate_result=lambda raw: raw,
+    )
+    asyncio.run(
+        comparator.compare(
+            {"reference_image_id": "ref", "render_ref": "render:1", "reasoning_level": "deep"}, comp_ctx
+        )
+    )
+    assert comp_requests[-1].reasoning_level == ReasoningLevel.DEEP

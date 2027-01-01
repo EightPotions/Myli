@@ -12,6 +12,8 @@ from typing import Any, Generic, Literal
 from ._harness._configuration import ConfigurationMixin
 from ._harness._helpers import (
     _canonical_json,
+    _coerce_reasoning_level_config,
+    _coerce_reasoning_setting,
     _concise,
     _optional_string,
     _required_string,
@@ -42,6 +44,7 @@ from .contracts import (
     CandidatePolicy,
     CandidateValidator,
     DefaultModelContextPolicy,
+    DefaultReasoningPolicy,
     DesignRenderer,
     DesignSpec,
     EventHandler,
@@ -53,6 +56,9 @@ from .contracts import (
     ModelContextPolicy,
     ModelRequest,
     ModelResponse,
+    ReasoningLevel,
+    ReasoningPolicy,
+    ReasoningSetting,
     RenderedArtifact,
     RunEvent,
     RunResult,
@@ -120,6 +126,10 @@ class Myli(
         include_rendered_artifacts_in_main_context: bool = False,
         stable_tool_definitions: bool = False,
         model_context_policy: ModelContextPolicy | None = None,
+        reasoning_level: ReasoningLevel | str | None = None,
+        reasoning_policy: ReasoningPolicy | None = None,
+        render_review_reasoning_level: ReasoningSetting | str = "auto",
+        asset_inspection_reasoning_level: ReasoningSetting | str = "auto",
         trace_redactor: TraceRedactor | None = None,
         limits: HarnessLimits | None = None,
     ) -> None:
@@ -189,6 +199,20 @@ class Myli(
         self.model_context_policy = (
             DefaultModelContextPolicy() if model_context_policy is None else model_context_policy
         )
+        self.reasoning_level = (
+            None
+            if reasoning_level is None
+            else _coerce_reasoning_level_config(reasoning_level, name="reasoning_level")
+        )
+        self.reasoning_policy = DefaultReasoningPolicy() if reasoning_policy is None else reasoning_policy
+        self.render_review_reasoning_level = _coerce_reasoning_setting(
+            render_review_reasoning_level,
+            name="render_review_reasoning_level",
+        )
+        self.asset_inspection_reasoning_level = _coerce_reasoning_setting(
+            asset_inspection_reasoning_level,
+            name="asset_inspection_reasoning_level",
+        )
         self._compact_render_context = (
             isinstance(
                 self.model_context_policy,
@@ -219,6 +243,9 @@ class Myli(
         capabilities: Collection[str] = (),
         input_artifacts: Sequence[InputArtifact] = (),
         history: Sequence[Message] = (),
+        reasoning_level: ReasoningLevel | str | None = None,
+        render_review_reasoning_level: ReasoningSetting | str | None = None,
+        asset_inspection_reasoning_level: ReasoningSetting | str | None = None,
         on_event: EventHandler | None = None,
         on_step: StepHandler | None = None,
     ) -> RunResult[TDesign]:
@@ -243,6 +270,9 @@ class Myli(
                 capabilities=capabilities,
                 input_artifacts=input_artifacts,
                 history=history,
+                reasoning_level=reasoning_level,
+                render_review_reasoning_level=render_review_reasoning_level,
+                asset_inspection_reasoning_level=asset_inspection_reasoning_level,
                 on_event=on_event,
                 on_step=on_step,
                 started=started,
@@ -300,6 +330,9 @@ class Myli(
         capabilities: Collection[str],
         input_artifacts: Sequence[InputArtifact],
         history: Sequence[Message],
+        reasoning_level: ReasoningLevel | str | None,
+        render_review_reasoning_level: ReasoningSetting | str | None,
+        asset_inspection_reasoning_level: ReasoningSetting | str | None,
         on_event: EventHandler | None,
         on_step: StepHandler | None,
         started: float,
@@ -308,6 +341,27 @@ class Myli(
         history = tuple(history)
         self._validate_history(history)
         resolved_capabilities = self._validate_capabilities(capabilities)
+        resolved_reasoning_level = (
+            self.reasoning_level
+            if reasoning_level is None
+            else _coerce_reasoning_level_config(reasoning_level, name="reasoning_level")
+        )
+        resolved_render_reasoning = (
+            self.render_review_reasoning_level
+            if render_review_reasoning_level is None
+            else _coerce_reasoning_setting(
+                render_review_reasoning_level,
+                name="render_review_reasoning_level",
+            )
+        )
+        resolved_asset_reasoning = (
+            self.asset_inspection_reasoning_level
+            if asset_inspection_reasoning_level is None
+            else _coerce_reasoning_setting(
+                asset_inspection_reasoning_level,
+                name="asset_inspection_reasoning_level",
+            )
+        )
         resolved_input_artifacts = self._prepare_input_artifacts(
             input_artifacts,
             run_id=run_id,
@@ -331,6 +385,9 @@ class Myli(
             can_edit=bool(can_edit),
             capabilities=resolved_capabilities,
             started_at=started,
+            reasoning_level=resolved_reasoning_level,
+            render_review_reasoning_level=resolved_render_reasoning,
+            asset_inspection_reasoning_level=resolved_asset_reasoning,
             input_artifacts=resolved_input_artifacts,
             input_artifact_locks={artifact_id: asyncio.Lock() for artifact_id in resolved_input_artifacts},
         )
@@ -357,6 +414,13 @@ class Myli(
                 run_prompt_index=run_prompt_index,
             )
             step_tools = self._tool_definitions_for(state)
+            step_reasoning_level = self._select_reasoning_level(
+                state,
+                step=step,
+                step_id=step_id,
+                validation_failures=validation_failures,
+                protocol_failures=model_response_failures,
+            )
             provider_attempt = 0
             protocol_retry = False
             response: ModelResponse | None = None
@@ -384,6 +448,7 @@ class Myli(
                                     messages=prepared_messages,
                                     tools=step_tools,
                                     output_schema=self._output_schema,
+                                    reasoning_level=step_reasoning_level,
                                 )
                             ),
                             timeout=self.limits.model_timeout_seconds,
@@ -408,6 +473,7 @@ class Myli(
                         latency_seconds=elapsed,
                         success=False,
                         retry_count=attempt_retry_count,
+                        reasoning_level=step_reasoning_level,
                     )
                     await self._emit(
                         on_event,
@@ -447,6 +513,7 @@ class Myli(
                         latency_seconds=elapsed,
                         success=False,
                         retry_count=attempt_retry_count,
+                        reasoning_level=step_reasoning_level,
                     )
                     await self._emit(
                         on_event,
@@ -494,6 +561,7 @@ class Myli(
                         latency_seconds=elapsed,
                         success=False,
                         retry_count=attempt_retry_count,
+                        reasoning_level=step_reasoning_level,
                     )
                     await self._emit(
                         on_event,
@@ -533,6 +601,7 @@ class Myli(
                     latency_seconds=model_latency,
                     success=True,
                     retry_count=attempt_retry_count,
+                    reasoning_level=step_reasoning_level,
                 )
                 await self._emit(
                     on_event,

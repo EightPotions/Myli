@@ -13,11 +13,15 @@ from ..contracts import (
     Asset,
     AssetSearchProvider,
     FailureMode,
+    ReasoningLevel,
+    ReasoningSetting,
     TDesign,
     ToolCall,
     ToolContext,
     VisualReviewImage,
     VisualReviewRequest,
+    _coerce_reasoning_level,
+    _min_reasoning_level,
 )
 from ..errors import (
     DesignValidationError,
@@ -35,6 +39,31 @@ from ._types import (
 
 
 class VisualToolsMixin:
+    @staticmethod
+    def _resolve_sub_reasoning_level(
+        *,
+        configured: ReasoningSetting,
+        arguments: Mapping[str, Any],
+        default_auto: ReasoningLevel,
+        state: _RunState[Any],
+        tool_name: str,
+    ) -> ReasoningLevel:
+        has_argument = "reasoning_level" in arguments
+        if configured != "auto":
+            if has_argument:
+                raise ValueError(
+                    f"{tool_name} reasoning_level is configured by the application and cannot be overridden."
+                )
+            return configured
+        if has_argument:
+            raw = arguments["reasoning_level"]
+            if not isinstance(raw, str):
+                raise ValueError(f"{tool_name} reasoning_level must be off, fast, or deep.")
+            return _coerce_reasoning_level(raw, name=f"{tool_name} reasoning_level")
+        if state.reasoning_level is not None:
+            return _min_reasoning_level(default_auto, state.reasoning_level)
+        return default_auto
+
     async def _render_design(
         self,
         call: ToolCall,
@@ -43,9 +72,18 @@ class VisualToolsMixin:
         context: ToolContext,
     ) -> _CallExecution:
         argument_names = set(call.arguments)
-        if "patch" not in argument_names or not argument_names.issubset(
-            {"base_render_ref", "patch", "questions", "page_numbers"}
-        ):
+        allowed = {"base_render_ref", "patch", "questions", "page_numbers"}
+        if state.render_review_reasoning_level == "auto":
+            allowed.add("reasoning_level")
+        if "patch" not in argument_names or not argument_names.issubset(allowed):
+            if "reasoning_level" in argument_names and state.render_review_reasoning_level != "auto":
+                return self._call_error(
+                    state,
+                    call,
+                    failure_mode,
+                    status="rejected",
+                    message="render_design reasoning_level is configured by the application and cannot be overridden.",
+                )
             return self._call_error(
                 state,
                 call,
@@ -87,6 +125,27 @@ class VisualToolsMixin:
                 failure_mode,
                 status="rejected",
                 message=f"Invalid vision questions: {exc}",
+                cause=exc,
+            )
+        try:
+            review_reasoning_level = self._resolve_sub_reasoning_level(
+                configured=state.render_review_reasoning_level,
+                arguments=call.arguments,
+                default_auto=(
+                    ReasoningLevel.DEEP
+                    if questions or (page_numbers is not None and len(page_numbers) > 1)
+                    else ReasoningLevel.FAST
+                ),
+                state=state,
+                tool_name="render_design",
+            )
+        except (TypeError, ValueError) as exc:
+            return self._call_error(
+                state,
+                call,
+                failure_mode,
+                status="rejected",
+                message=str(exc),
                 cause=exc,
             )
         base_document: Mapping[str, Any] = state.current_document
@@ -200,6 +259,7 @@ class VisualToolsMixin:
                     ),
                     prompt=review_prompt,
                     purpose="render_review",
+                    reasoning_level=review_reasoning_level,
                 ),
                 state=state,
                 context=context,
@@ -425,7 +485,18 @@ class VisualToolsMixin:
         context: ToolContext,
     ) -> _CallExecution:
         argument_names = set(call.arguments)
-        if "asset_ref" not in argument_names or not argument_names.issubset({"asset_ref", "questions"}):
+        allowed = {"asset_ref", "questions"}
+        if state.asset_inspection_reasoning_level == "auto":
+            allowed.add("reasoning_level")
+        if "asset_ref" not in argument_names or not argument_names.issubset(allowed):
+            if "reasoning_level" in argument_names and state.asset_inspection_reasoning_level != "auto":
+                return self._call_error(
+                    state,
+                    call,
+                    failure_mode,
+                    status="rejected",
+                    message="inspect_asset reasoning_level is configured by the application and cannot be overridden.",
+                )
             return self._call_error(
                 state,
                 call,
@@ -442,6 +513,23 @@ class VisualToolsMixin:
                 failure_mode,
                 status="rejected",
                 message=f"Invalid vision questions: {exc}",
+                cause=exc,
+            )
+        try:
+            review_reasoning_level = self._resolve_sub_reasoning_level(
+                configured=state.asset_inspection_reasoning_level,
+                arguments=call.arguments,
+                default_auto=ReasoningLevel.DEEP if questions else ReasoningLevel.FAST,
+                state=state,
+                tool_name="inspect_asset",
+            )
+        except (TypeError, ValueError) as exc:
+            return self._call_error(
+                state,
+                call,
+                failure_mode,
+                status="rejected",
+                message=str(exc),
                 cause=exc,
             )
         reference = call.arguments["asset_ref"]
@@ -536,6 +624,7 @@ class VisualToolsMixin:
                     ),
                     prompt=self._asset_prompt(asset, questions),
                     purpose="asset_inspection",
+                    reasoning_level=review_reasoning_level,
                 ),
                 state=state,
                 context=context,

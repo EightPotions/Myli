@@ -21,6 +21,20 @@ class SchemaMixin:
     def _build_tool_definitions(self) -> tuple[ToolDefinition, ...]:
         definitions: list[ToolDefinition] = []
         if self.renderer is not None and self.vision_model is not None:
+            render_properties: dict[str, Any] = {
+                "base_render_ref": {"type": "string", "minLength": 1},
+                "patch": self._json_patch_schema(),
+                "questions": self._vision_questions_schema(),
+                "page_numbers": {
+                    "type": "array",
+                    "items": {"type": "integer", "minimum": 1},
+                    "minItems": 1,
+                    "maxItems": 4,
+                    "uniqueItems": True,
+                },
+            }
+            if self.render_review_reasoning_level == "auto":
+                render_properties["reasoning_level"] = self._reasoning_level_schema()
             definitions.append(
                 ToolDefinition(
                     name=RENDER_TOOL_NAME,
@@ -36,18 +50,7 @@ class SchemaMixin:
                     ),
                     input_schema={
                         "type": "object",
-                        "properties": {
-                            "base_render_ref": {"type": "string", "minLength": 1},
-                            "patch": self._json_patch_schema(),
-                            "questions": self._vision_questions_schema(),
-                            "page_numbers": {
-                                "type": "array",
-                                "items": {"type": "integer", "minimum": 1},
-                                "minItems": 1,
-                                "maxItems": 4,
-                                "uniqueItems": True,
-                            },
-                        },
+                        "properties": render_properties,
                         "required": ["patch"],
                         "additionalProperties": False,
                     },
@@ -93,6 +96,12 @@ class SchemaMixin:
                 )
             )
         if self._search_providers and self.vision_model is not None:
+            inspect_properties: dict[str, Any] = {
+                "asset_ref": {"type": "string", "minLength": 1},
+                "questions": self._vision_questions_schema(),
+            }
+            if self.asset_inspection_reasoning_level == "auto":
+                inspect_properties["reasoning_level"] = self._reasoning_level_schema()
             definitions.append(
                 ToolDefinition(
                     name=INSPECT_ASSET_TOOL_NAME,
@@ -102,10 +111,7 @@ class SchemaMixin:
                     ),
                     input_schema={
                         "type": "object",
-                        "properties": {
-                            "asset_ref": {"type": "string", "minLength": 1},
-                            "questions": self._vision_questions_schema(),
-                        },
+                        "properties": inspect_properties,
                         "required": ["asset_ref"],
                         "additionalProperties": False,
                     },
@@ -150,14 +156,9 @@ class SchemaMixin:
         self,
         state: _RunState[TDesign],
     ) -> tuple[ToolDefinition, ...]:
-        return tuple(
-            ToolDefinition(
-                name=definition.name,
-                description=definition.description,
-                input_schema=definition.input_schema,
-            )
-            for definition in self._tool_definitions
-            if (
+        result: list[ToolDefinition] = []
+        for definition in self._tool_definitions:
+            if not (
                 definition.name != RETRIEVE_EVIDENCE_TOOL_NAME
                 or self.stable_tool_definitions
                 or state.compacted_render_context
@@ -165,12 +166,62 @@ class SchemaMixin:
                     outcome.evidence_ref is not None and outcome.tool_name != RENDER_TOOL_NAME
                     for outcome in state.outcomes
                 )
-            )
-            and (
+            ):
+                continue
+            if not (
                 definition.name not in self._tools
                 or self._tools[definition.name].required_capabilities.issubset(state.capabilities)
+            ):
+                continue
+            input_schema = definition.input_schema
+            if definition.name == RENDER_TOOL_NAME and (
+                state.render_review_reasoning_level != self.render_review_reasoning_level
+            ):
+                input_schema = self._schema_with_reasoning_level(
+                    input_schema,
+                    enabled=state.render_review_reasoning_level == "auto",
+                )
+            elif definition.name == INSPECT_ASSET_TOOL_NAME and (
+                state.asset_inspection_reasoning_level != self.asset_inspection_reasoning_level
+            ):
+                input_schema = self._schema_with_reasoning_level(
+                    input_schema,
+                    enabled=state.asset_inspection_reasoning_level == "auto",
+                )
+            result.append(
+                ToolDefinition(
+                    name=definition.name,
+                    description=definition.description,
+                    input_schema=input_schema,
+                )
             )
-        )
+        return tuple(result)
+
+    def _schema_with_reasoning_level(
+        self,
+        schema: Any,
+        *,
+        enabled: bool,
+    ) -> dict[str, Any]:
+        updated = dict(schema)
+        properties = dict(updated.get("properties", {}))
+        if enabled:
+            properties["reasoning_level"] = self._reasoning_level_schema()
+        else:
+            properties.pop("reasoning_level", None)
+        updated["properties"] = properties
+        return updated
+
+    @staticmethod
+    def _reasoning_level_schema() -> dict[str, Any]:
+        return {
+            "type": "string",
+            "enum": ["off", "fast", "deep"],
+            "description": (
+                "Optional provider-neutral reasoning effort for this visual review: "
+                "off for minimal overhead, fast for routine checks, or deep for complex visual analysis."
+            ),
+        }
 
     def _build_output_schema(self) -> dict[str, Any]:
         return {

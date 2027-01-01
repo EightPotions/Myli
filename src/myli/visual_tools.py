@@ -9,12 +9,50 @@ from collections.abc import Awaitable, Callable, Mapping, Sequence
 from dataclasses import dataclass, field
 from typing import Any
 
-from .contracts import RenderedArtifact, ToolContext, VisionModel, VisualReviewImage, VisualReviewRequest
+from .contracts import (
+    ReasoningLevel,
+    ReasoningSetting,
+    RenderedArtifact,
+    ToolContext,
+    VisionModel,
+    VisualReviewImage,
+    VisualReviewRequest,
+    _coerce_reasoning_level,
+)
 
 
 ArtifactLoader = Callable[[str, ToolContext], Awaitable[RenderedArtifact]]
 ContactSheetBuilder = Callable[[Sequence[str], Sequence[RenderedArtifact]], tuple[tuple[VisualReviewImage, ...], str]]
-_CacheKey = tuple[str, tuple[str, ...], tuple[str, ...], str]
+_CacheKey = tuple[str, tuple[str, ...], tuple[str, ...], str, ReasoningLevel | None]
+
+
+def _validate_reasoning_setting(value: Any, *, name: str) -> ReasoningSetting:
+    if isinstance(value, ReasoningLevel):
+        return value
+    if isinstance(value, str):
+        normalized = value.strip().lower()
+        if normalized == "auto":
+            return "auto"
+        return _coerce_reasoning_level(normalized, name=name)
+    raise TypeError(f"{name} must be auto, off, fast, or deep.")
+
+
+def _resolve_helper_reasoning_level(
+    configured: ReasoningSetting,
+    arguments: Mapping[str, Any],
+    *,
+    name: str,
+) -> ReasoningLevel | None:
+    if configured != "auto":
+        if "reasoning_level" in arguments:
+            raise ValueError(f"{name} reasoning_level is configured by the application and cannot be overridden.")
+        return configured
+    if "reasoning_level" not in arguments or arguments["reasoning_level"] is None:
+        return None
+    raw = arguments["reasoning_level"]
+    if not isinstance(raw, str):
+        raise ValueError(f"{name} reasoning_level must be off, fast, or deep.")
+    return _coerce_reasoning_level(raw, name=f"{name} reasoning_level")
 
 
 async def _gather_cancelling(coroutines: Sequence[Awaitable[Any]]) -> list[Any]:
@@ -41,6 +79,7 @@ class BatchVisualInspector:
     max_assets: int = 16
     max_questions: int = 8
     max_cache_entries: int = 256
+    reasoning_level: ReasoningSetting = "auto"
     analysis_prompt: str = "Inspect every supplied image. Use these shared questions as guidance:"
     contact_sheet_builder: ContactSheetBuilder | None = None
     cache: OrderedDict[_CacheKey, dict[str, Any]] = field(default_factory=OrderedDict)
@@ -54,6 +93,10 @@ class BatchVisualInspector:
             or self.max_cache_entries < 1
         ):
             raise ValueError("max_cache_entries must be a positive integer.")
+        self.reasoning_level = _validate_reasoning_setting(
+            self.reasoning_level,
+            name="BatchVisualInspector.reasoning_level",
+        )
         if not isinstance(self.cache, OrderedDict):
             self.cache = OrderedDict(self.cache)
 
@@ -97,7 +140,12 @@ class BatchVisualInspector:
         presentation = str(arguments.get("presentation", "separate")).strip()
         if presentation not in {"separate", "contact_sheet"}:
             raise ValueError('presentation must be either "separate" or "contact_sheet".')
-        cache_key: _CacheKey = (context.run_id, tuple(refs), tuple(questions), presentation)
+        resolved_reasoning = _resolve_helper_reasoning_level(
+            self.reasoning_level,
+            arguments,
+            name="BatchVisualInspector",
+        )
+        cache_key: _CacheKey = (context.run_id, tuple(refs), tuple(questions), presentation, resolved_reasoning)
         cached = self._get_cached(cache_key)
         if cached is not None:
             return cached
@@ -150,6 +198,7 @@ class BatchVisualInspector:
                     response_schema=self.response_schema,
                     response_schema_name=self.response_schema_name,
                     purpose="asset_inspection",
+                    reasoning_level=resolved_reasoning,
                 )
                 review_images = getattr(context, "review_images", None)
                 if callable(review_images):
@@ -181,8 +230,24 @@ class ReferenceRenderComparator:
     validate_result: Callable[[Any], Mapping[str, Any]]
     prompt: str = "Compare the supplied reference and rendered reconstruction."
     input_kind: str = "attached_image"
+    reasoning_level: ReasoningSetting = "auto"
+
+    def __post_init__(self) -> None:
+        object.__setattr__(
+            self,
+            "reasoning_level",
+            _validate_reasoning_setting(
+                self.reasoning_level,
+                name="ReferenceRenderComparator.reasoning_level",
+            ),
+        )
 
     async def compare(self, arguments: Mapping[str, Any], context: ToolContext) -> dict[str, Any]:
+        resolved_reasoning = _resolve_helper_reasoning_level(
+            self.reasoning_level,
+            arguments,
+            name="ReferenceRenderComparator",
+        )
         reference_id = str(arguments["reference_image_id"])
         registered = context.input_artifacts.get(reference_id)
         if registered is None or registered.kind != self.input_kind:
@@ -232,6 +297,7 @@ class ReferenceRenderComparator:
             system_prompt=self.system_prompt,
             response_schema=self.response_schema,
             response_schema_name=self.response_schema_name,
+            reasoning_level=resolved_reasoning,
         )
         review_images = getattr(context, "review_images", None)
         if callable(review_images):

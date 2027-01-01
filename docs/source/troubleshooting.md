@@ -33,15 +33,16 @@ Tools using FailureMode.RETURN_ERROR report recoverable outcomes. Tools using
 FailureMode.RAISE abort with {py:class}`~myli.ToolExecutionError` or a stable
 provider exception.
 
-Malformed provider responses, including tool-call arguments that are not strict
-JSON objects, are retried before any tool executes. Configure the number of
-consecutive correction attempts with
-`HarnessLimits.max_model_response_retries`. Exhausting that budget raises
-{py:class}`~myli.ModelProtocolError`.
+Malformed provider responses—including non-strict JSON tool-call arguments,
+malformed `ToolCall` shapes, or duplicate tool-call IDs across a run—are retried
+before any tool executes. Configure the number of consecutive correction
+attempts with `HarnessLimits.max_model_response_retries`. Exhausting that budget
+raises {py:class}`~myli.ModelProtocolError`.
 
-Model, renderer, vision, and asset-search waits also have finite defaults in
-{py:class}`~myli.HarnessLimits`. Increase the corresponding timeout only after
-checking the underlying integration and its own retry behavior.
+Model, renderer, `on_rendered_candidate`, vision, and asset-search waits also
+have finite defaults in {py:class}`~myli.HarnessLimits`. Increase the
+corresponding timeout only after checking the underlying integration and its own
+retry behavior.
 
 ## A model provider request fails
 
@@ -50,6 +51,14 @@ Provider SDK exceptions do not form part of Myli's public contract. Catch
 {py:class}`~myli.ProviderTimeoutError`, or
 {py:class}`~myli.ProviderRateLimitError` for those specific failure modes. Other
 provider request failures raise the common {py:class}`~myli.ProviderError` base.
+
+To automatically retry transient rate-limit, connection, and timeout failures on
+main and vision calls without burning `max_model_steps`, set
+`HarnessLimits.max_provider_retries` (with optional
+`provider_retry_base_delay_seconds` and `provider_retry_max_delay_seconds`). If
+a provider rejects strict structured-output keywords (such as empty schemas or
+`minLength`), pass `strict_schema=False` or `output_mode="json"` to
+{py:class}`~myli.LiteLLMMainModel` / {py:class}`~myli.LiteLLMVisionModel`.
 
 ## Editing is disabled
 

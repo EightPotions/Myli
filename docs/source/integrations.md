@@ -33,14 +33,59 @@ uses a different model service.
 
 `output_mode` supports three portability modes:
 
-- `"structured"` (default) requests strict schema-constrained output;
+- `"structured"` (default) requests schema-constrained output (`strict_schema=True`
+  by default on `LiteLLMMainModel` and `LiteLLMVisionModel`; set
+  `strict_schema=False` when a provider rejects non-strict JSON Schema keywords);
 - `"json"` requests a JSON object without provider-side schema enforcement;
 - `"text"` relies on Myli's final parsing, validation, and retry.
+
+When a request has no available tools, `LiteLLMMainModel` omits the `tools`
+wire field instead of sending an empty array.
 
 Pass generation settings such as `timeout`, `temperature`, or token limits via
 `model_options` and `vision_options`. Model names, connection values, messages,
 tools, output format, and streaming are client-owned and cannot be overridden
 through those option mappings.
+
+### Per-request reasoning effort
+
+Reasoning effort is a per-request, provider-neutral
+{py:class}`~myli.ReasoningLevel` (`OFF`, `FAST`, `DEEP`) carried on
+{py:class}`~myli.ModelRequest`, {py:class}`~myli.VisualReviewRequest`, and
+{py:class}`~myli.ModelCallTrace`.
+
+- **Top-level (main model)** reasoning is strictly user-configured on
+  {py:class}`~myli.Myli` or per run via `Myli.run(reasoning_level=...)` and
+  `reasoning_policy`:
+  - {py:class}`~myli.DefaultReasoningPolicy` (default) starts simple requests in
+    `FAST`, escalates to `DEEP` on complex initial requests, multiple renders,
+    unresolved high-severity findings, failed tool steps, or validation/protocol
+    retries, and returns to `FAST` for routine follow-ups and final output after
+    `commit_render`. Passing `reasoning_level` caps the policy at that level.
+  - {py:class}`~myli.FixedReasoningPolicy` pins every main step to one level, or
+    applications can inject a custom {py:class}`~myli.ReasoningPolicy`.
+- **Vision sub-calls** (`render_review_reasoning_level`,
+  `asset_inspection_reasoning_level`, `BatchVisualInspector.reasoning_level`,
+  and `ReferenceRenderComparator.reasoning_level`) can either be fixed to a
+  `ReasoningLevel` or left at `"auto"` (default) so the main agent can choose
+  `"off"`, `"fast"`, or `"deep"` per tool call. When fixed, the `reasoning_level`
+  argument is omitted from the tool schema and agent overrides are rejected.
+
+```python
+from myli import DefaultReasoningPolicy, Myli, ReasoningLevel
+
+myli = Myli(
+    ...,
+    reasoning_level=ReasoningLevel.DEEP,
+    reasoning_policy=DefaultReasoningPolicy(),
+    render_review_reasoning_level="auto",
+    asset_inspection_reasoning_level=ReasoningLevel.FAST,
+)
+```
+
+Provider adapters translate `ReasoningLevel` to provider-specific wire options
+via `reasoning_effort_map` (defaulting to `OFF -> "none"`, `FAST -> "low"`,
+`DEEP -> "high"`; map a level to `None` to omit the wire field).
 
 LiteLLM prompt-cache controls remain provider configuration. They can be passed
 through the options mappings used by {py:class}`~myli.Myli`:
@@ -96,10 +141,16 @@ myli = Myli(
 ```
 
 The main adapter sends stateless Responses requests, carries encrypted reasoning
-forward with function-call results, and requests JSON-object final text. Myli
-still validates final model output against its response and design contracts. The
-vision adapter sends all labeled images in one request. When a review supplies a
-JSON Schema, it uses non-strict schema mode by default. Set
+forward with function-call results in a bounded LRU cache
+(`max_cached_reasoning_calls=1024`), sorts tool definitions deterministically,
+validates tool arguments with strict JSON parsing, and translates SDK errors
+into Myli's provider exception hierarchy. Myli still validates final model
+output against its response and design contracts. Both adapters translate
+per-request `ReasoningLevel` via `reasoning_effort_map` (falling back to
+`reasoning_effort` when `reasoning_level` is `None`). The vision adapter sends
+all labeled images in one request and publishes usage metadata so vision tokens
+appear in `ModelCallTrace`, `RunUsage`, and `max_total_provider_tokens`. When a
+review supplies a JSON Schema, it uses non-strict schema mode by default. Set
 `strict_schema=True` only when that schema satisfies OpenAI's strict schema
 requirements; callers should validate the returned review either way.
 
@@ -135,13 +186,19 @@ provider. This lets relevance policies retain errors and recent evidence without
 creating provider-invalid request histories.
 
 The default compaction threshold is configurable with
-`DefaultModelContextPolicy(compact_after_model_calls=...)`. A compact render's
-`evidence_ref` resolves to an object containing the original tool name, arguments,
-and complete result through `retrieve_evidence`.
+`DefaultModelContextPolicy(compact_after_model_calls=..., min_compacted_bytes=...)`.
+Committed renders remain uncompacted alongside the latest render. A compact
+render's `evidence_ref` resolves to an object containing the original tool name,
+arguments, and complete result through `retrieve_evidence`. Pass
+`Myli(..., stable_tool_definitions=True)` when using prompt caching to keep
+`retrieve_evidence` stably present in tool definitions from step 0 instead of
+adding it mid-run.
 
-`ToolBudgetContextPolicy` extends the default policy with a model-facing status
-message showing remaining tool allowances. Pair it with
-`format_tool_budget_prompt` to describe the ceilings at the start of the run:
+`ToolBudgetContextPolicy` extends the default policy by appending a model-facing
+status message at the end of the message list (preserving the cached
+conversation prefix) showing remaining allowances for non-rejected, non-deferred
+calls. Pair it with `format_tool_budget_prompt` to describe the ceilings at the
+start of the run:
 
 ```python
 from myli import ToolBudgetContextPolicy, format_tool_budget_prompt
@@ -222,10 +279,12 @@ requires `can_edit=True`.
 `myli.visual_tools` supplies helpers for application-defined `AgentTool`
 implementations. `BatchVisualInspector` loads a requested set of asset refs and
 reviews the images together. The application provides the loader, response
-schema, and result validator. Its cache is keyed by run ID, refs, questions, and
-presentation, so a ref reused in another run is loaded and reviewed again. By
-default, one request can include up to 16 distinct refs and eight questions. An
-optional contact-sheet builder supports a combined presentation.
+schema, and result validator. Its bounded LRU cache (`max_cache_entries=256`,
+with `clear_run_cache(run_id)`) is keyed by run ID, refs, questions,
+presentation, and reasoning level, deduplicates concurrent identical calls, and
+cancels sibling loads on failure. By default, one request can include up to 16
+distinct refs and eight questions. An optional contact-sheet builder supports a
+combined presentation.
 
 `ReferenceRenderComparator` compares a registered input image with a successful
 render. The application provides the comparison request handler, response
@@ -234,8 +293,13 @@ render with several selected pages, also pass `page_number`. The helper rejects
 an ambiguous or unselected page instead of silently comparing the first image.
 For a single selected page, it uses that page automatically. The default input
 kind is `attached_image`; any additional questions require answers numbered from
-one in the supplied order. These helpers do not register model tools on their
-own.
+one in the supplied order.
+
+Both helpers accept `reasoning_level` (fixed `ReasoningLevel` or `"auto"` for
+main-agent choice) and automatically route vision calls through
+`ToolContext.review_images()` when run inside Myli so nested calls are recorded
+in `StepTrace.model_calls`, `RunResult.usage`, and `max_total_provider_tokens`.
+These helpers do not register model tools on their own.
 
 ## Asset search
 
@@ -376,6 +440,9 @@ limits = HarnessLimits(
     max_model_steps=10,
     max_model_response_retries=1,
     max_validation_retries=1,
+    max_provider_retries=2,
+    provider_retry_base_delay_seconds=0.5,
+    provider_retry_max_delay_seconds=10.0,
     max_renders=2,
     max_searches_per_provider=2,
     max_asset_inspections=4,
@@ -389,25 +456,30 @@ limits = HarnessLimits(
     max_consecutive_noop_renders=1,
     model_timeout_seconds=90,
     render_timeout_seconds=20,
+    rendered_candidate_callback_timeout_seconds=30,
     vision_timeout_seconds=60,
     search_timeout_seconds=10,
 )
 ```
 
 Timeouts are finite positive seconds and apply independently to each external
-operation. Patch, document, artifact, history, and optional total-run limits are
-available on the same object. The five generic controls shown above default to
-``None``. Tool-call identity uses the tool name and canonical strict-JSON
-arguments. Candidate identity uses canonical serialized documents within the
-render or final validation phase. A render is a no-op when its validated document
-is identical to the current document or to the ``base_render_ref`` candidate it
-revises. Crossing one of these run-wide limits raises
-{py:class}`~myli.RunLimitExceeded`.
+operation. Setting `max_provider_retries > 0` retries transient
+`ProviderRateLimitError`, `ProviderConnectionError`, `ProviderTimeoutError`, and
+timeout failures on main and vision calls with exponential backoff and jitter
+without consuming `max_model_steps`. Patch, document, artifact, history, and
+optional total-run limits are available on the same object. The five generic
+controls shown above default to ``None``. Tool-call identity uses the tool name
+and canonical strict-JSON arguments (deferred calls are rolled back so retries
+do not trip `max_repeated_tool_calls`). Candidate identity uses canonical
+serialized documents within the render or final validation phase. A render is a
+no-op when its validated document is identical to the current document or to the
+``base_render_ref`` candidate it revises. Crossing one of these run-wide limits
+raises {py:class}`~myli.RunLimitExceeded`.
 
 Pass an async `on_event` handler to {py:meth}`myli.Myli.run` for progress UI or
 telemetry. Deterministic model, tool, and validation events carry run and step
 IDs, phase, optional tool name, status, a safe message, and elapsed time. The
-The `kind` field combines phase and status, such as
+`kind` field combines phase and status, such as
 `tool.started`, `model.completed`, or `validation.failed`.
 
 Use async `on_step` to persist each completed model/tool iteration immediately.

@@ -61,6 +61,21 @@ available below myli.integrations.
 ## Models and messages
 
 ~~~{eval-rst}
+.. autoclass:: ReasoningLevel
+   :members:
+
+.. autoclass:: ReasoningContext
+   :members:
+
+.. autoclass:: ReasoningPolicy
+   :members:
+
+.. autoclass:: DefaultReasoningPolicy
+   :members:
+
+.. autoclass:: FixedReasoningPolicy
+   :members:
+
 .. autoclass:: ModelContextPolicy
    :members:
 
@@ -100,6 +115,12 @@ available below myli.integrations.
    :members:
 
 .. autoclass:: Message
+   :members:
+
+.. autoclass:: TextMessagePart
+   :members:
+
+.. autoclass:: ImageMessagePart
    :members:
 ~~~
 

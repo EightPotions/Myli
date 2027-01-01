@@ -30,22 +30,36 @@ MainModel and VisionModel are public protocols. Applications can inject fakes,
 custom transports, or different providers. LiteLLM is the default integration
 and supports separate main and vision configuration.
 
+Before every `MainModel.complete` call, Myli consults a synchronous
+`ReasoningPolicy` (defaulting to `DefaultReasoningPolicy`, bounded by any
+user-configured top-level `reasoning_level`) to attach a provider-neutral
+`ReasoningLevel` (`OFF`, `FAST`, `DEEP`) to `ModelRequest`. Sub-calls such as
+render review, asset inspection, and visual-tool comparisons can be pinned to a
+user-configured `ReasoningLevel` or left at `"auto"` for the main agent to
+choose per tool call. Provider adapters translate `ReasoningLevel` to
+provider-specific wire parameters.
+
 A `ModelContextPolicy` prepares an isolated message view immediately before each
 main-model completion. After three completed main-model calls, its default
 implementation compacts superseded successful render exchanges while retaining
-the latest review, candidate references, unresolved high-severity findings, tool
-errors, and authorization evidence. Application policies may select or summarize
-context using run metadata and tool outcomes, while Myli keeps the original run
-history and enforces pinned prompts plus complete, uniquely identified assistant
-tool-call/result groups.
+the latest render, any committed render, candidate references, unresolved
+high-severity findings, tool errors, and authorization evidence. Application
+policies may select or summarize context using run metadata and tool outcomes,
+while Myli keeps the original run history and enforces pinned prompts plus
+complete, uniquely identified assistant tool-call/result groups.
 
 VisionModel receives a VisualReviewRequest containing one or more labeled images,
-the review prompt, optional system guidance, detail hints, and an optional JSON
-Schema. This keeps image order and semantic roles explicit across the main-agent to
-vision-agent boundary. The LiteLLM adapter validates structured responses before
-they become tool evidence. The injected OpenAI Responses adapters can also carry
-main-model function calls and labeled multi-image reviews; their vision adapter
-uses non-strict schema mode by default, leaving result validation to the caller.
+the review prompt, optional system guidance, detail hints, an optional
+`reasoning_level`, and an optional JSON Schema. This keeps image order and
+semantic roles explicit across the main-agent to vision-agent boundary. Custom
+tools and `myli.visual_tools` helpers can route nested reviews through
+`ToolContext.review_images()` so their latency, usage, and reasoning level are
+recorded in `ModelCallTrace`, `RunUsage`, and `max_total_provider_tokens`. The
+LiteLLM adapter validates structured responses before they become tool evidence.
+The injected OpenAI Responses adapters carry main-model function calls in a
+bounded LRU reasoning cache and publish vision usage metadata; their vision
+adapter uses non-strict schema mode by default, leaving result validation to the
+caller.
 
 ## Evidence and policy
 
@@ -117,7 +131,13 @@ under the run ID so a reused asset ref cannot return another run's result.
 
 Core Myli run state holds tool counters, search budgets, aggregate provider and
 tool-result usage, canonical repetition signatures, assets, outcomes, preview
-caches, traces, and identifiers. Reusable application helpers may hold their own
-cache; `BatchVisualInspector` isolates entries with the run ID. Cancellation
-propagates through awaited work and is never wrapped. The application remains
-solely responsible for accepting, applying, and persisting a returned candidate.
+caches and locks, traces, and identifiers. When `parallel_tool_calls=True`,
+Myli runs contiguous `parallel_safe` slices (including read-only built-ins
+`search_assets_*`, `inspect_asset`, and `retrieve_evidence`) concurrently while
+preserving strict ordering around non-parallel-safe calls; multiple visible
+`InputArtifact`s also load concurrently. Reusable application helpers bound
+their own caches: `BatchVisualInspector` isolates entries by run ID with LRU
+eviction, and `OpenAIResponsesMainModel` bounds cached reasoning entries.
+Cancellation propagates through awaited work and is never wrapped. The
+application remains solely responsible for accepting, applying, and persisting a
+returned candidate.

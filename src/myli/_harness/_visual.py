@@ -441,6 +441,16 @@ class VisualToolsMixin:
                 status="rejected",
                 message="The asset reference must come from this run.",
             )
+        asset = state.assets[reference]
+        artifact = state.preview_cache.get(reference)
+        if artifact is None and asset.preview is None and asset.preview_loader is None:
+            return self._call_error(
+                state,
+                call,
+                failure_mode,
+                status="rejected",
+                message="This asset has no inspectable preview.",
+            )
         if state.inspection_calls >= self.limits.max_asset_inspections:
             return self._call_error(
                 state,
@@ -449,24 +459,13 @@ class VisualToolsMixin:
                 status="rejected",
                 message="The asset inspection budget is exhausted.",
             )
-        state.inspection_calls += 1
-        asset = state.assets[reference]
-        artifact = state.preview_cache.get(reference)
         if artifact is None:
             if asset.preview is not None:
                 artifact = asset.preview
-            elif asset.preview_loader is None:
-                return self._call_error(
-                    state,
-                    call,
-                    failure_mode,
-                    status="rejected",
-                    message="This asset has no inspectable preview.",
-                )
             else:
                 try:
                     artifact = await asyncio.wait_for(
-                        asset.preview_loader(),
+                        asset.preview_loader(),  # type: ignore[misc]
                         timeout=self.limits.asset_load_timeout_seconds,
                     )
                 except asyncio.TimeoutError as exc:
@@ -501,6 +500,15 @@ class VisualToolsMixin:
                     cause=exc,
                 )
             state.preview_cache[reference] = artifact
+        if state.inspection_calls >= self.limits.max_asset_inspections:
+            return self._call_error(
+                state,
+                call,
+                failure_mode,
+                status="rejected",
+                message="The asset inspection budget is exhausted.",
+            )
+        state.inspection_calls += 1
         try:
             review = await self._review_with_trace(
                 VisualReviewRequest(

@@ -296,6 +296,24 @@ class RuntimeMixin:
                     f"The repeated tool call limit of {limit} identical calls was exceeded for {call.name}."
                 )
 
+    def _unrecord_deferred_tool_call(
+        self,
+        state: _RunState[Any],
+        outcome: ToolOutcome,
+    ) -> None:
+        if self.limits.max_repeated_tool_calls is None or outcome.status != "deferred":
+            return
+        try:
+            arguments = _canonical_json(dict(outcome.arguments))
+        except (TypeError, ValueError):
+            return
+        signature = (outcome.tool_name, arguments)
+        count = state.tool_call_counts.get(signature, 0)
+        if count <= 1:
+            state.tool_call_counts.pop(signature, None)
+        else:
+            state.tool_call_counts[signature] = count - 1
+
     def _record_tool_result(self, state: _RunState[Any], outcome: ToolOutcome) -> None:
         limit = self.limits.max_total_tool_result_bytes
         if limit is None:

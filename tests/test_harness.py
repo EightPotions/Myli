@@ -11,10 +11,12 @@ from typing import Any
 import pytest
 
 from myli import (
+    Allow,
     Asset,
     CandidateContext,
     ConfigurationError,
     DefaultModelContextPolicy,
+    Defer,
     DesignSpec,
     FailureMode,
     HarnessLimits,
@@ -33,6 +35,7 @@ from myli import (
     ToolCall,
     ToolContext,
     ToolExecutionError,
+    ToolOutcome,
     VisualReviewImage,
     VisualReviewRequest,
     apply_json_patch,
@@ -3411,3 +3414,177 @@ def test_validation_failure_history_clears_after_new_tool_work_phase() -> None:
     second_validation_retry = model.requests[3].messages[-1].content or ""
     assert "Editing is disabled; patch must be null." in second_validation_retry
     assert "contain exactly message and patch" not in second_validation_retry
+
+
+def test_asset_inspection_budget_not_consumed_by_missing_preview_or_failed_load() -> None:
+    attempts = 0
+
+    async def flaky_preview_loader() -> RenderedArtifact:
+        nonlocal attempts
+        attempts += 1
+        if attempts == 1:
+            raise RuntimeError("transient storage failure")
+        return RenderedArtifact(b"loaded-preview", "image/png")
+
+    assets = [
+        Asset(id="no-preview", uri="asset://no-preview", kind="palette"),
+        Asset(id="flaky", uri="asset://flaky", kind="photo", preview_loader=flaky_preview_loader),
+    ]
+    library = FakeSearch("library", assets)
+
+    def inspect_no_preview(request: ModelRequest) -> ModelResponse:
+        return ModelResponse(
+            tool_calls=(
+                ToolCall(
+                    id="inspect-none",
+                    name="inspect_asset",
+                    arguments={"asset_ref": searched_asset_ref(request, source="library", asset_id="no-preview")},
+                ),
+            )
+        )
+
+    def inspect_flaky(call_id: str):
+        def _step(request: ModelRequest) -> ModelResponse:
+            return ModelResponse(
+                tool_calls=(
+                    ToolCall(
+                        id=call_id,
+                        name="inspect_asset",
+                        arguments={"asset_ref": searched_asset_ref(request, source="library", asset_id="flaky")},
+                    ),
+                )
+            )
+
+        return _step
+
+    model = FakeMainAgent(
+        [
+            ModelResponse(
+                tool_calls=(ToolCall(id="search-1", name="search_assets_library", arguments={"query": "photos"}),)
+            ),
+            inspect_no_preview,
+            inspect_flaky("inspect-flaky-1"),
+            inspect_flaky("inspect-flaky-2"),
+            ModelResponse(content=json.dumps({"message": "Inspected.", "patch": None})),
+        ]
+    )
+    harness = Myli(
+        main_model=model,
+        vision_model=FakeVisionAgent(),
+        design_spec=DESIGN_SPEC,
+        asset_search_providers=[library],
+        limits=HarnessLimits(max_asset_inspections=1),
+    )
+
+    result = asyncio.run(harness.run(request="Inspect an asset.", design=CURRENT_DESIGN))
+
+    assert result.message == "Inspected."
+    assert [outcome.status for outcome in result.tool_outcomes] == [
+        "succeeded",
+        "rejected",
+        "failed",
+        "succeeded",
+    ]
+    assert attempts == 2
+
+
+def test_evidence_retrieval_budget_not_consumed_by_invalid_pointer_or_oversized_result() -> None:
+    class LargeProjectedTool(FakeAgentTool):
+        async def execute(self, arguments: Mapping[str, Any], context: ToolContext) -> Any:
+            del arguments, context
+            return {"large": "x" * 400, "small": "ok"}
+
+        def model_view(self, result: Any, context: ToolContext) -> Any:
+            del result, context
+            return {"summary": "projected"}
+
+    def retrieve_sequence(request: ModelRequest) -> ModelResponse:
+        evidence_ref = json.loads(request.messages[-1].content or "null")["evidence_ref"]
+        return ModelResponse(
+            tool_calls=(
+                ToolCall(
+                    id="retrieve-bad-pointer",
+                    name="retrieve_evidence",
+                    arguments={"evidence_ref": evidence_ref, "json_pointer": "/missing"},
+                ),
+                ToolCall(
+                    id="retrieve-oversized",
+                    name="retrieve_evidence",
+                    arguments={"evidence_ref": evidence_ref},
+                ),
+                ToolCall(
+                    id="retrieve-small",
+                    name="retrieve_evidence",
+                    arguments={"evidence_ref": evidence_ref, "json_pointer": "/small"},
+                ),
+                ToolCall(
+                    id="retrieve-exhausted",
+                    name="retrieve_evidence",
+                    arguments={"evidence_ref": evidence_ref, "json_pointer": "/small"},
+                ),
+            )
+        )
+
+    model = FakeMainAgent(
+        [
+            ModelResponse(tool_calls=(ToolCall(id="call-1", name="lookup_brand", arguments={"key": "primary"}),)),
+            retrieve_sequence,
+            ModelResponse(content=json.dumps({"message": "Done.", "patch": None})),
+        ]
+    )
+    harness = Myli(
+        main_model=model,
+        design_spec=DESIGN_SPEC,
+        tools=[LargeProjectedTool(required_capabilities=frozenset())],
+        limits=HarnessLimits(max_evidence_retrievals=1, max_evidence_result_bytes=128),
+    )
+
+    result = asyncio.run(harness.run(request="Retrieve evidence.", design=CURRENT_DESIGN))
+
+    assert [outcome.status for outcome in result.tool_outcomes] == [
+        "succeeded",
+        "rejected",
+        "rejected",
+        "succeeded",
+        "rejected",
+    ]
+    assert result.tool_outcomes[3].result["value"] == "ok"
+    assert "budget is exhausted" in (result.tool_outcomes[4].message or "")
+
+
+def test_deferred_tool_call_can_be_retried_under_max_repeated_tool_calls() -> None:
+    class DeferOnceMiddleware:
+        def __init__(self) -> None:
+            self.deferred = False
+
+        async def before_call(self, call: ToolCall, context: ToolContext):
+            del call, context
+            if not self.deferred:
+                self.deferred = True
+                return Defer("Wait for approval.")
+            return Allow()
+
+        async def after_call(self, call: ToolCall, outcome: ToolOutcome, context: ToolContext) -> None:
+            del call, outcome, context
+
+    tool = FakeAgentTool(required_capabilities=frozenset())
+    model = FakeMainAgent(
+        [
+            ModelResponse(tool_calls=(ToolCall(id="call-1", name="lookup_brand", arguments={"key": "primary"}),)),
+            ModelResponse(tool_calls=(ToolCall(id="call-2", name="lookup_brand", arguments={"key": "primary"}),)),
+            ModelResponse(content=json.dumps({"message": "Done.", "patch": None})),
+        ]
+    )
+    harness = Myli(
+        main_model=model,
+        design_spec=DESIGN_SPEC,
+        tools=[tool],
+        middleware=[DeferOnceMiddleware()],
+        limits=HarnessLimits(max_repeated_tool_calls=1),
+    )
+
+    result = asyncio.run(harness.run(request="Lookup brand.", design=CURRENT_DESIGN))
+
+    assert result.message == "Done."
+    assert [outcome.status for outcome in result.tool_outcomes] == ["deferred", "succeeded"]
+    assert len(tool.calls) == 1

@@ -81,6 +81,7 @@ class ToolExecutionMixin:
                 raise
             for execution in executions:
                 self._record_tool_result(state, execution.outcome)
+                self._unrecord_deferred_tool_call(state, execution.outcome)
                 state.outcomes.append(execution.outcome)
                 await self._tool_finished(
                     execution.outcome,
@@ -97,6 +98,7 @@ class ToolExecutionMixin:
             execution = await self._invoke_tool(call, state, metadata)
             executions.append(execution)
             self._record_tool_result(state, execution.outcome)
+            self._unrecord_deferred_tool_call(state, execution.outcome)
             state.outcomes.append(execution.outcome)
             total_latency += execution.outcome.latency_seconds or 0.0
             await self._tool_finished(
@@ -443,7 +445,6 @@ class ToolExecutionMixin:
                 status="rejected",
                 message="The evidence retrieval budget is exhausted.",
             )
-        state.evidence_retrievals += 1
         try:
             value = _resolve_json_pointer(
                 source,
@@ -478,6 +479,7 @@ class ToolExecutionMixin:
                     "to select a smaller value."
                 ),
             )
+        state.evidence_retrievals += 1
         return _CallExecution(
             outcome=self._outcome(
                 state,

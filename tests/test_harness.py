@@ -3323,3 +3323,91 @@ def test_default_context_keeps_tool_errors_and_commit_authorization_evidence() -
 def test_default_model_context_policy_validates_compaction_threshold() -> None:
     with pytest.raises(ValueError, match="positive integer"):
         DefaultModelContextPolicy(compact_after_model_calls=0)
+
+
+def test_duplicate_tool_call_id_is_retried_as_protocol_error() -> None:
+    model = FakeMainAgent(
+        [
+            ModelResponse(
+                tool_calls=(ToolCall(id="call-1", name="render_design", arguments={"patch": []}),),
+                metadata={"usage": {"input_tokens": 10, "output_tokens": 5}},
+            ),
+            ModelResponse(
+                tool_calls=(ToolCall(id="call-1", name="render_design", arguments={"patch": []}),),
+                metadata={"usage": {"input_tokens": 12, "output_tokens": 6}},
+            ),
+            ModelResponse(
+                content=json.dumps({"message": "Recovered after duplicate call ID.", "patch": None}),
+                metadata={"usage": {"input_tokens": 15, "output_tokens": 7}},
+            ),
+        ]
+    )
+    events = []
+
+    async def capture_event(event) -> None:
+        events.append(event)
+
+    harness = Myli(
+        main_model=model,
+        vision_model=FakeVisionAgent(),
+        design_spec=DESIGN_SPEC,
+        renderer=FakeRenderer(),
+        limits=HarnessLimits(max_model_response_retries=1),
+    )
+
+    result = asyncio.run(
+        harness.run(
+            request="Inspect the design.",
+            design=CURRENT_DESIGN,
+            on_event=capture_event,
+        )
+    )
+
+    assert result.message == "Recovered after duplicate call ID."
+    assert len(model.requests) == 3
+    correction = model.requests[2].messages[-1].content or ""
+    assert "Tool call IDs must be unique across the complete run." in correction
+    model_events = [event.kind for event in events if event.kind.startswith("model.")]
+    assert model_events == [
+        "model.started",
+        "model.completed",
+        "model.started",
+        "model.failed",
+        "model.started",
+        "model.completed",
+    ]
+    main_calls = [call for call in result.model_calls if call.purpose == "main"]
+    assert [call.success for call in main_calls] == [True, False, True]
+    assert [call.retry_count for call in main_calls] == [0, 0, 1]
+
+
+def test_validation_failure_history_clears_after_new_tool_work_phase() -> None:
+    model = FakeMainAgent(
+        [
+            ModelResponse(content=json.dumps({"message": "First.", "patch": None, "extra": True})),
+            ModelResponse(tool_calls=(ToolCall(id="render-1", name="render_design", arguments={"patch": []}),)),
+            ModelResponse(
+                content=json.dumps(
+                    {
+                        "message": "Second.",
+                        "patch": [{"op": "replace", "path": "/background", "value": "#111111"}],
+                    }
+                )
+            ),
+            ModelResponse(content=json.dumps({"message": "Done.", "patch": None})),
+        ]
+    )
+    harness = Myli(
+        main_model=model,
+        vision_model=FakeVisionAgent(),
+        design_spec=DESIGN_SPEC,
+        renderer=FakeRenderer(),
+        limits=HarnessLimits(max_validation_retries=2),
+    )
+
+    result = asyncio.run(harness.run(request="Inspect only.", design=CURRENT_DESIGN, can_edit=False))
+
+    assert result.message == "Done."
+    second_validation_retry = model.requests[3].messages[-1].content or ""
+    assert "Editing is disabled; patch must be null." in second_validation_retry
+    assert "contain exactly message and patch" not in second_validation_retry

@@ -379,6 +379,10 @@ class Myli(
                 if not isinstance(response, ModelResponse):
                     raise ModelProtocolError("MainModel.complete must return ModelResponse.")
                 self._validate_model_response(response)
+                if response.tool_calls:
+                    self._validate_tool_calls(response.tool_calls)
+                    if state.call_ids.intersection(call.id for call in response.tool_calls):
+                        raise ModelProtocolError("Tool call IDs must be unique across the complete run.")
             except asyncio.TimeoutError as exc:
                 elapsed = time.perf_counter() - model_started
                 self._record_model_call(
@@ -513,9 +517,7 @@ class Myli(
             )
 
             if response.tool_calls:
-                self._validate_tool_calls(response.tool_calls)
-                if state.call_ids.intersection(call.id for call in response.tool_calls):
-                    raise ModelProtocolError("Tool call IDs must be unique across the complete run.")
+                validation_failures.clear()
                 state.call_ids.update(call.id for call in response.tool_calls)
                 self._record_tool_calls(state, response.tool_calls)
                 messages.append(

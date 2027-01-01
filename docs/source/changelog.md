@@ -5,6 +5,44 @@ the public contracts evolve.
 
 ## Unreleased
 
+## 0.9.1
+
+- Defaulted `strict_schema` to `False` on `LiteLLMMainModel` and
+  `LiteLLMVisionModel` (matching `OpenAIResponsesVisionModel` and avoiding
+  provider rejections on RFC 6902 patch schemas) and exposed `strict_schema` on
+  `Myli(...)`.
+- Made adaptive reasoning opt-in (`Myli(..., reasoning_policy=None)` by default)
+  so non-reasoning models do not receive unsolicited `reasoning_effort` /
+  `reasoning` parameters and explicit adapter settings are preserved; exposed
+  `reasoning_effort_map` and `vision_reasoning_effort_map` on `Myli(...)` and
+  omitted `include=["reasoning.encrypted_content"]` on `OpenAIResponsesMainModel`
+  when reasoning is disabled.
+- Preserved and replayed opaque provider reasoning state (`thinking_blocks`,
+  `reasoning_content`, and message/tool-call `provider_specific_fields` such as
+  Gemini `thought_signature`) across tool-call turns in `LiteLLMMainModel`,
+  scoped by conversation fingerprint in a bounded LRU cache.
+- Allowed exact, lossless JSON `int`-to-`float` round-trips in
+  `PydanticDesignSpec` (`DesignSpec(..., allow_int_to_float=True)`).
+- Enforced `request.response_schema` JSON parsing and schema validation
+  centrally in `Myli._review_with_trace()` for all `VisionModel`
+  implementations, including `OpenAIResponsesVisionModel`.
+- Made vision review image `detail` configurable instead of hardcoding
+  `"original"`: `review_render` uses `InputArtifact.detail` for reference
+  artifacts, and `BatchVisualInspector` / `ReferenceRenderComparator` expose
+  `image_detail` (default `"high"`).
+- Enforced the run-level `reasoning_level` ceiling across custom
+  `ReasoningPolicy` implementations and agent-supplied vision-tool
+  `reasoning_level` arguments.
+- Fixed `DefaultModelContextPolicy` compaction to retain `render_design`
+  evidence when a separate `review_render` reports unresolved high-severity
+  findings and to include attached `ImageMessagePart` bytes in
+  `min_compacted_bytes`.
+- Hardened adapters and JSON parsing: scoped `OpenAIResponsesMainModel`'s
+  reasoning cache by conversation fingerprint, deep-copied LiteLLM `options`
+  per request, removed the process-global `@lru_cache` on
+  `_stable_tool_content`, and caught `RecursionError` on deeply nested JSON
+  inputs.
+
 ## 0.9.0
 
 - **Breaking alpha defaults for direct main-agent sight:** multimodal main models

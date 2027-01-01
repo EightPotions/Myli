@@ -8,7 +8,7 @@ import myli
 
 def test_version_is_exposed() -> None:
     """The package exposes its current release version."""
-    assert myli.__version__ == "0.6.0"
+    assert myli.__version__ == "0.7.0"
 
 
 def test_core_harness_is_exposed() -> None:
@@ -26,6 +26,11 @@ def test_core_harness_is_exposed() -> None:
     assert myli.ModelContext.__name__ == "ModelContext"
     assert myli.ModelContextPolicy.__name__ == "ModelContextPolicy"
     assert myli.DefaultModelContextPolicy.__name__ == "DefaultModelContextPolicy"
+    assert myli.ReasoningLevel.__name__ == "ReasoningLevel"
+    assert myli.ReasoningContext.__name__ == "ReasoningContext"
+    assert myli.ReasoningPolicy.__name__ == "ReasoningPolicy"
+    assert myli.DefaultReasoningPolicy.__name__ == "DefaultReasoningPolicy"
+    assert myli.FixedReasoningPolicy.__name__ == "FixedReasoningPolicy"
     assert myli.ModelCallTrace.__name__ == "ModelCallTrace"
     assert myli.RunUsage.__name__ == "RunUsage"
     assert not hasattr(myli, "ImageAsset")

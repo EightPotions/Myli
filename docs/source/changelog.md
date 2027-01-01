@@ -5,6 +5,36 @@ the public contracts evolve.
 
 ## Unreleased
 
+## 0.7.0
+
+- Added provider-neutral, per-request reasoning controls via `ReasoningLevel`
+  (`OFF`, `FAST`, `DEEP`), `ReasoningContext`, `ReasoningPolicy`,
+  `DefaultReasoningPolicy`, and `FixedReasoningPolicy` on `ModelRequest`,
+  `VisualReviewRequest`, and `ModelCallTrace`.
+- Top-level main-model reasoning is user-configured (`Myli` and `Myli.run`
+  `reasoning_level` / `reasoning_policy`), while vision sub-calls
+  (`render_review_reasoning_level`, `asset_inspection_reasoning_level`,
+  `BatchVisualInspector.reasoning_level`, and
+  `ReferenceRenderComparator.reasoning_level`) can be fixed or left at `"auto"`
+  for the main agent to select per call.
+- `LiteLLMMainModel`, `LiteLLMVisionModel`, `OpenAIResponsesMainModel`, and
+  `OpenAIResponsesVisionModel` map per-request `ReasoningLevel` through
+  customizable `reasoning_effort_map` settings.
+- Added configurable transient provider retries with exponential backoff and
+  jitter (`max_provider_retries`, `provider_retry_base_delay_seconds`,
+  `provider_retry_max_delay_seconds`) and `rendered_candidate_callback_timeout_seconds`.
+- Added `ToolContext.review_images()` so `BatchVisualInspector`,
+  `ReferenceRenderComparator`, and custom tools record nested vision calls in
+  `StepTrace.model_calls`, `RunResult.usage`, and `max_total_provider_tokens`.
+- Hardened reliability and efficiency: retried tool-call protocol errors, fixed
+  premature budget consumption on rejected/deferred calls, omitted empty `tools`
+  and added `strict_schema` on LiteLLM adapters, bounded LRU caches in
+  `OpenAIResponsesMainModel` and `BatchVisualInspector`, preserved prompt caches
+  in `ToolBudgetContextPolicy` and added `stable_tool_definitions`, optimized
+  `apply_json_patch` and JSON canonical/comparison helpers, cached
+  `RenderedArtifact.data_url()` base64 encodings, and parallelized read-only
+  built-in tools and concurrent visible input-artifact loading.
+
 ## 0.6.0
 
 - `render_design` can select one to four pages through a renderer's

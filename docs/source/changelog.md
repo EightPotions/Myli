@@ -5,6 +5,43 @@ the public contracts evolve.
 
 ## Unreleased
 
+## 0.9.0
+
+- **Breaking alpha defaults for direct main-agent sight:** multimodal main models
+  now see user-supplied images and rendered candidates directly by default.
+  `InputArtifact.include_in_main_context` defaults to `True`,
+  `Myli(include_rendered_artifacts_in_main_context=...)` defaults to
+  `renderer is not None` (with configurable `rendered_artifact_detail="high"`),
+  `Myli(auto_review_renders=...)` defaults to `False` (and requires a configured
+  `vision_model` when `True`), and passing only `model=...` no longer
+  auto-creates a `LiteLLMVisionModel`.
+- Added native multimodal `Message(role="tool")` support: `render_design` and
+  `view_artifact` attach rendered/viewed images directly to their tool result
+  message. `OpenAIResponsesMainModel` emits multimodal `function_call_output`
+  arrays natively, `LiteLLMMainModel` translates them to a trailing synthetic
+  user message by default (or sends native multimodal tool messages with
+  `native_multimodal_tool_results=True`), and `OpenAIResponsesVisionModel` now
+  includes image dimension labels matching `LiteLLMVisionModel`.
+- Added the built-in `parallel_safe` `view_artifact` tool (`enable_view_artifact`,
+  `HarnessLimits.max_artifact_views`, `HarnessLimits.crop_timeout_seconds`) for
+  on-demand inspection of `render_ref` (including `page_number`),
+  `input_artifact_id`, and discovered `asset_ref` previews with configurable
+  `detail` and optional normalized `[0, 1]` cropping via `CropRegion` and
+  injectable `ImageCropper`. `DefaultModelContextPolicy` now compacts superseded
+  `view_artifact` image payloads alongside superseded renders.
+- Enriched optional `vision_model` reviews (`review_render` and inline
+  `render_design`): added optional `intent`, `compare_with_render_ref`
+  (before/after comparison), and `reference_artifact_id` arguments, automatic
+  injection of the applied RFC 6902 revision patch, unresolved findings from the
+  prior render review, and renderer `elements`/`layout` metadata, plus
+  `DEFAULT_VISUAL_REVIEW_SCHEMA` and `Myli(render_review_schema=...)`.
+
+Migration: pass `auto_review_renders=True` with an explicit `vision_model=...`
+to retain the `0.8.0` inline visual-review default, and pass
+`include_rendered_artifacts_in_main_context=False`, `enable_view_artifact=False`,
+and `InputArtifact(..., include_in_main_context=False)` for text-only main
+models.
+
 ## 0.8.0
 
 - Final responses can now include optional `selected_render_ref` (with

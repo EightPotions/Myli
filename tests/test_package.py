@@ -8,7 +8,7 @@ import myli
 
 def test_version_is_exposed() -> None:
     """The package exposes its current release version."""
-    assert myli.__version__ == "0.8.0"
+    assert myli.__version__ == "0.9.0"
 
 
 def test_core_harness_is_exposed() -> None:
@@ -23,6 +23,9 @@ def test_core_harness_is_exposed() -> None:
     assert myli.TextMessagePart.__name__ == "TextMessagePart"
     assert myli.VisualReviewImage.__name__ == "VisualReviewImage"
     assert myli.VisualReviewRequest.__name__ == "VisualReviewRequest"
+    assert myli.CropRegion.__name__ == "CropRegion"
+    assert myli.ImageCropper.__name__ == "ImageCropper"
+    assert isinstance(myli.DEFAULT_VISUAL_REVIEW_SCHEMA, dict)
     assert myli.ModelContext.__name__ == "ModelContext"
     assert myli.ModelContextPolicy.__name__ == "ModelContextPolicy"
     assert myli.DefaultModelContextPolicy.__name__ == "DefaultModelContextPolicy"

@@ -37,6 +37,7 @@ from ._types import (
     INSPECT_ASSET_TOOL_NAME,
     RENDER_TOOL_NAME,
     RETRIEVE_EVIDENCE_TOOL_NAME,
+    REVIEW_RENDER_TOOL_NAME,
     _CallExecution,
     _RunState,
     _ToolBatchMetadata,
@@ -229,9 +230,11 @@ class ToolExecutionMixin:
         failure_mode: FailureMode,
         context: ToolContext,
     ) -> _CallExecution:
-        if call.name == RENDER_TOOL_NAME and self.renderer is not None and self.vision_model is not None:
+        if call.name == RENDER_TOOL_NAME and self.renderer is not None:
             return await self._render_design(call, state, failure_mode, context)
-        if call.name == COMMIT_RENDER_TOOL_NAME and self.renderer is not None and self.vision_model is not None:
+        if call.name == REVIEW_RENDER_TOOL_NAME and self.renderer is not None and self.vision_model is not None:
+            return await self._review_render(call, state, failure_mode, context)
+        if call.name == COMMIT_RENDER_TOOL_NAME and self.renderer is not None:
             return self._commit_render(call, state, failure_mode)
         if call.name == INSPECT_ASSET_TOOL_NAME and self._search_providers and self.vision_model is not None:
             return await self._inspect_asset(call, state, failure_mode, context)

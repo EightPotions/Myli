@@ -13,6 +13,7 @@ from ._types import (
     INSPECT_ASSET_TOOL_NAME,
     RENDER_TOOL_NAME,
     RETRIEVE_EVIDENCE_TOOL_NAME,
+    REVIEW_RENDER_TOOL_NAME,
     _RunState,
 )
 
@@ -20,11 +21,11 @@ from ._types import (
 class SchemaMixin:
     def _build_tool_definitions(self) -> tuple[ToolDefinition, ...]:
         definitions: list[ToolDefinition] = []
-        if self.renderer is not None and self.vision_model is not None:
+        if self.renderer is not None:
+            inline_review = self.vision_model is not None and self.auto_review_renders
             render_properties: dict[str, Any] = {
                 "base_render_ref": {"type": "string", "minLength": 1},
                 "patch": self._json_patch_schema(),
-                "questions": self._vision_questions_schema(),
                 "page_numbers": {
                     "type": "array",
                     "items": {"type": "integer", "minimum": 1},
@@ -33,22 +34,43 @@ class SchemaMixin:
                     "uniqueItems": True,
                 },
             }
-            if self.render_review_reasoning_level == "auto":
-                render_properties["reasoning_level"] = self._reasoning_level_schema()
+            if inline_review:
+                render_properties["review"] = {
+                    "type": "boolean",
+                    "description": (
+                        "Whether to run visual review immediately (default true). "
+                        "Set false to preview a render without invoking the vision model."
+                    ),
+                }
+                render_properties["questions"] = self._vision_questions_schema()
+                if self.render_review_reasoning_level == "auto":
+                    render_properties["reasoning_level"] = self._reasoning_level_schema()
+                render_description = (
+                    "Render a validated current or proposed design and optionally receive "
+                    "visual feedback. Patch is relative to the current design unless "
+                    "base_render_ref selects a previously rendered candidate. Set review=false "
+                    "to preview a render without paying for a vision request. "
+                    "Optionally ask one or more open questions about the rendered images. "
+                    "When supported by the renderer, page_numbers selects one or more "
+                    "1-based pages to send as separate images in one visual review. "
+                    "A successful call returns a render_ref that you can select directly "
+                    "via selected_render_ref in the final response (with patch null) or "
+                    "via commit_render without rendering again."
+                )
+            else:
+                render_description = (
+                    "Render a validated current or proposed design without running visual "
+                    "review. Patch is relative to the current design unless base_render_ref "
+                    "selects a previously rendered candidate. When supported by the renderer, "
+                    "page_numbers selects one or more 1-based pages to render. A successful "
+                    "call returns a render_ref that you can review with review_render (when "
+                    "available) or select directly via selected_render_ref in the final "
+                    "response (with patch null) or via commit_render without rendering again."
+                )
             definitions.append(
                 ToolDefinition(
                     name=RENDER_TOOL_NAME,
-                    description=(
-                        "Render a validated current or proposed design and receive "
-                        "visual feedback. Patch is relative to the current design unless "
-                        "base_render_ref selects a previously rendered candidate. "
-                        "Optionally ask one or more open questions about the rendered images. "
-                        "When supported by the renderer, page_numbers selects one or more "
-                        "1-based pages to send as separate images in one visual review. "
-                        "A successful call returns a render_ref that you can select directly "
-                        "via selected_render_ref in the final response (with patch null) or "
-                        "via commit_render without rendering again."
-                    ),
+                    description=render_description,
                     input_schema={
                         "type": "object",
                         "properties": render_properties,
@@ -57,6 +79,29 @@ class SchemaMixin:
                     },
                 )
             )
+            if self.vision_model is not None:
+                review_properties: dict[str, Any] = {
+                    "render_ref": {"type": "string", "minLength": 1},
+                    "questions": self._vision_questions_schema(),
+                }
+                if self.render_review_reasoning_level == "auto":
+                    review_properties["reasoning_level"] = self._reasoning_level_schema()
+                definitions.append(
+                    ToolDefinition(
+                        name=REVIEW_RENDER_TOOL_NAME,
+                        description=(
+                            "Run visual review on an already-rendered candidate identified by "
+                            "render_ref without rendering again. Optionally ask one or more open "
+                            "questions about the rendered images."
+                        ),
+                        input_schema={
+                            "type": "object",
+                            "properties": review_properties,
+                            "required": ["render_ref"],
+                            "additionalProperties": False,
+                        },
+                    )
+                )
             definitions.append(
                 ToolDefinition(
                     name=COMMIT_RENDER_TOOL_NAME,
@@ -159,12 +204,20 @@ class SchemaMixin:
     ) -> tuple[ToolDefinition, ...]:
         result: list[ToolDefinition] = []
         for definition in self._tool_definitions:
+            if (
+                definition.name == REVIEW_RENDER_TOOL_NAME
+                and self.auto_review_renders
+                and not self.stable_tool_definitions
+                and not state.has_unreviewed_render
+            ):
+                continue
             if not (
                 definition.name != RETRIEVE_EVIDENCE_TOOL_NAME
                 or self.stable_tool_definitions
                 or state.compacted_render_context
                 or any(
-                    outcome.evidence_ref is not None and outcome.tool_name != RENDER_TOOL_NAME
+                    outcome.evidence_ref is not None
+                    and outcome.tool_name not in {RENDER_TOOL_NAME, REVIEW_RENDER_TOOL_NAME}
                     for outcome in state.outcomes
                 )
             ):
@@ -175,8 +228,14 @@ class SchemaMixin:
             ):
                 continue
             input_schema = definition.input_schema
-            if definition.name == RENDER_TOOL_NAME and (
-                state.render_review_reasoning_level != self.render_review_reasoning_level
+            if (
+                definition.name == RENDER_TOOL_NAME
+                and self.vision_model is not None
+                and self.auto_review_renders
+                and state.render_review_reasoning_level != self.render_review_reasoning_level
+            ) or (
+                definition.name == REVIEW_RENDER_TOOL_NAME
+                and state.render_review_reasoning_level != self.render_review_reasoning_level
             ):
                 input_schema = self._schema_with_reasoning_level(
                     input_schema,

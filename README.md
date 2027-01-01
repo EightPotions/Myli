@@ -28,17 +28,17 @@ design_spec = DesignSpec(
     schema={"type": "object"},
     validator=validate_untrusted_candidate,
     serializer=lambda doc: doc,
-    normalizer=normalize_trusted_input,       # optional
-    input_migrator=migrate_stored_document,   # optional
+    normalizer=normalize_trusted_input,  # optional
+    input_migrator=migrate_stored_document,  # optional
 )
 
 myli = Myli(
     design_spec=design_spec,
-    model="provider/main-model",              # or inject main_model=MainModel(...)
-    vision_model="provider/vision-model",     # or inject vision_model=VisionModel(...)
+    model="provider/main-model",  # or inject main_model=MainModel(...)
+    vision_model="provider/vision-model",  # or inject vision_model=VisionModel(...)
     renderer=FunctionRenderer(render_png),
-    reasoning_level=ReasoningLevel.DEEP,      # top-level ceiling (user-configured)
-    render_review_reasoning_level="auto",     # fixed level or "auto" for agent choice
+    reasoning_level=ReasoningLevel.DEEP,  # top-level ceiling (user-configured)
+    render_review_reasoning_level="auto",  # fixed level or "auto" for agent choice
 )
 
 result = await myli.run(
@@ -62,7 +62,7 @@ and aggregated `usage`.
 | **Strict document boundaries** | Separate trusted-input normalization vs. strict untrusted-candidate validation (runtime JSON Schema + exact round-trip check), optional `prompt_schema`, and bounded RFC 6902 `apply_json_patch`. |
 | **Provider-neutral models** | Injectable `MainModel` and `VisionModel` protocols, built-in `LiteLLMMainModel`/`LiteLLMVisionModel`, and `myli.integrations.openai_responses` adapters with stable error taxonomy and optional transient retries. |
 | **Per-request reasoning** | `ReasoningLevel` (`OFF`, `FAST`, `DEEP`) controlled by `ReasoningPolicy` (`DefaultReasoningPolicy` / `FixedReasoningPolicy`) for the main model, and fixed or `"auto"` agent-chosen levels for vision sub-calls. |
-| **Visual review & commits** | `render_design` (single or multi-page `render_pages`, incremental `base_render_ref`, `on_rendered_candidate`, optional direct image context) and `commit_render` selection without re-rendering or persisting. |
+| **Visual review & selection** | `render_design` (single or multi-page `render_pages`, incremental `base_render_ref`, `on_rendered_candidate`, optional direct image context, `auto_review_renders=False` or `review=False` preview mode), separate `review_render`, and `selected_render_ref` in the final response (or `commit_render`) without re-rendering or persisting. |
 | **Tools, middleware & assets** | Typed `AgentTool` with capabilities, timeouts, `model_view` projections + `retrieve_evidence`, `ToolMiddleware` (`Allow`/`Reject`/`Defer`), `CandidatePolicy`, run-scoped `AssetSearchProvider`s, `InputArtifact`s, and `myli.visual_tools`. |
 | **Cache & context control** | Canonical JSON/tool ordering, `DefaultModelContextPolicy` compaction, `ToolBudgetContextPolicy`, `stable_tool_definitions`, and cached artifact base64 encoding. |
 | **Safety, budgets & tracing** | `HarnessLimits` for steps, retries, renders, tokens, result bytes, stagnation, and timeouts; `RunEvent`s, `StepTrace`/`ModelCallTrace`, `RunUsage`, `trace_redactor`, parallel read-only tools, and run-isolated state. |

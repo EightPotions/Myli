@@ -263,16 +263,32 @@ A successful `render_design` call returns a run-scoped `render_ref`. Pass that
 reference back to `render_design` as `base_render_ref` to apply a revision patch
 to that rendered candidate. Incremental renders can be chained, and Myli composes
 their patches so the selected proposal remains relative to the original document.
-Pass any successful reference to `commit_render` to select the already rendered
-document as the run's proposal without invoking the renderer or vision model
-again. Commit is selection, not persistence: the application still decides
-whether to save {py:attr}`myli.RunResult.design`. After a commit, the model should
-return `patch: null`. Myli also accepts a final patch that produces a canonically
-identical document; a conflicting patch is a normal validation failure and retry.
+
+Rendering and visual review are decoupled:
+
+- A `renderer` can be configured without a `vision_model` (including with
+  `on_rendered_candidate` or `include_rendered_artifacts_in_main_context=True`)
+  to preview renders at zero vision cost.
+- Set `Myli(..., auto_review_renders=False)` to make `render_design` render-only
+  and expose the separate `review_render(render_ref, questions?, reasoning_level?)`
+  tool so the agent pays for visual review only when needed (bounded by
+  `HarnessLimits.max_render_reviews`).
+- With the default `auto_review_renders=True`, the model can still pass
+  `review=False` to `render_design` for a preview-only render and optionally call
+  `review_render` afterward without re-rendering.
+
+To select a previously rendered candidate without an extra `commit_render` tool
+round-trip, the model can set `selected_render_ref` to its `render_ref` with
+`patch: null` directly in the final JSON response (`commit_render` remains
+supported for compatibility). Selection is never persistence: the application
+still decides whether to save {py:attr}`myli.RunResult.design`. Myli also accepts
+a final patch that produces a canonically identical document; a conflicting patch
+or conflicting `selected_render_ref` is a normal validation failure and retry.
 Before returning, candidate policies run in the `final` phase with every completed
-tool outcome. `RunResult.design`, `changed`, and `patch` describe the committed
-render, while uncommitted renders remain previews only. Committing a render
-requires `can_edit=True`.
+tool outcome and `CandidateContext.selected_render_ref`. `RunResult.design`,
+`changed`, `patch`, and `selected_render_ref` describe the selected render, while
+unselected renders remain previews only. Selecting a render requires
+`can_edit=True`.
 
 ### Shared visual tools
 

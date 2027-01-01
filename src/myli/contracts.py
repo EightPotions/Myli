@@ -395,6 +395,7 @@ class DefaultModelContextPolicy:
         if len(render_outcomes) < 2:
             return source
 
+        latest_render_ref = render_outcomes[-1].result["render_ref"]
         committed_render_ref: str | None = None
         for outcome in reversed(context.tool_outcomes):
             if (
@@ -406,22 +407,38 @@ class DefaultModelContextPolicy:
                 committed_render_ref = outcome.result["render_ref"]
                 break
 
-        compacted: dict[str, tuple[str, str]] = {}
-        for outcome in render_outcomes[:-1]:
+        retained_refs = {latest_render_ref}
+        if committed_render_ref is not None:
+            retained_refs.add(committed_render_ref)
+
+        compacted: dict[str, tuple[str, str, str]] = {}
+        for outcome in context.tool_outcomes:
+            if outcome.tool_name not in {"render_design", "review_render"}:
+                continue
+            if (
+                not outcome.succeeded
+                or outcome.evidence_ref is None
+                or not isinstance(outcome.result, Mapping)
+                or not isinstance(outcome.result.get("render_ref"), str)
+            ):
+                continue
             render_ref = outcome.result["render_ref"]
-            if render_ref == committed_render_ref:
+            if render_ref in retained_refs:
                 continue
             if _contains_unresolved_high_severity(outcome.result.get("visual_review")):
                 continue
             if self.min_compacted_bytes > 0 and (outcome.result_size_bytes or 0) < self.min_compacted_bytes:
                 continue
             compacted[outcome.call_id] = (
+                outcome.tool_name,
                 render_ref,
                 outcome.evidence_ref,
             )
         if not compacted:
             return source
-        compacted_render_refs = {render_ref for render_ref, _evidence_ref in compacted.values()}
+        compacted_render_refs = {
+            render_ref for tool_name, render_ref, _evidence_ref in compacted.values() if tool_name == "render_design"
+        }
 
         prepared: list[Message] = []
         for message in source:
@@ -437,7 +454,7 @@ class DefaultModelContextPolicy:
                 calls = tuple(
                     replace(
                         call,
-                        arguments={"evidence_ref": compacted[call.id][1]},
+                        arguments={"evidence_ref": compacted[call.id][2]},
                     )
                     if call.id in compacted
                     else call
@@ -446,13 +463,13 @@ class DefaultModelContextPolicy:
                 prepared.append(replace(message, tool_calls=calls))
                 continue
             if message.role == "tool" and message.tool_call_id in compacted:
-                render_ref, evidence_ref = compacted[message.tool_call_id]
+                tool_name, render_ref, evidence_ref = compacted[message.tool_call_id]
                 prepared.append(
                     replace(
                         message,
                         content=canonical_json_dumps(
                             {
-                                "tool": "render_design",
+                                "tool": tool_name,
                                 "render_ref": render_ref,
                                 "status": "superseded",
                                 "evidence_ref": evidence_ref,
@@ -595,9 +612,9 @@ class DefaultReasoningPolicy:
     @staticmethod
     def _latest_render_has_high_severity(outcomes: Sequence[ToolOutcome]) -> bool:
         for outcome in reversed(outcomes):
-            if outcome.tool_name != "render_design" or not outcome.succeeded:
+            if outcome.tool_name not in {"render_design", "review_render"} or not outcome.succeeded:
                 continue
-            if isinstance(outcome.result, Mapping):
+            if isinstance(outcome.result, Mapping) and "visual_review" in outcome.result:
                 return _contains_unresolved_high_severity(outcome.result.get("visual_review"))
             return False
         return False

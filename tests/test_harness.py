@@ -2689,11 +2689,15 @@ def test_patch_schemas_do_not_embed_the_complete_design_schema() -> None:
         "questions",
         "page_numbers",
         "reasoning_level",
+        "review",
     }
     assert render_schema["properties"]["page_numbers"]["maxItems"] == 4
     assert render_schema["properties"]["questions"]["maxItems"] == 8
     assert render_schema["properties"]["reasoning_level"]["enum"] == ["off", "fast", "deep"]
     assert "$defs" not in render_schema
+
+    review_schema = next(defn for defn in harness._tool_definitions if defn.name == "review_render").input_schema
+    assert set(review_schema["properties"]) == {"render_ref", "questions", "reasoning_level"}
 
     fixed_harness = Myli(
         main_model=FakeMainAgent([]),
@@ -2707,13 +2711,26 @@ def test_patch_schemas_do_not_embed_the_complete_design_schema() -> None:
         "patch",
         "questions",
         "page_numbers",
+        "review",
     }
-    commit_schema = harness._tool_definitions[1].input_schema
+    commit_schema = next(defn for defn in harness._tool_definitions if defn.name == "commit_render").input_schema
     assert commit_schema == {
         "type": "object",
         "properties": {"render_ref": {"type": "string", "minLength": 1}},
         "required": ["render_ref"],
         "additionalProperties": False,
+    }
+    separated_harness = Myli(
+        main_model=FakeMainAgent([]),
+        vision_model=FakeVisionAgent(),
+        design_spec=spec,
+        renderer=FakeRenderer(),
+        auto_review_renders=False,
+    )
+    assert set(separated_harness._tool_definitions[0].input_schema["properties"]) == {
+        "base_render_ref",
+        "patch",
+        "page_numbers",
     }
     assert set(harness._output_schema["properties"]) == {"message", "patch", "selected_render_ref"}
     assert "$defs" not in harness._output_schema
@@ -4197,3 +4214,178 @@ def test_final_response_selected_render_ref_validates_edit_capability_existence_
     assert conflict_result.selected_render_ref == "render:1"
     assert conflict_result.design == {"background": "#111111", "elements": []}
     assert "conflicts with the committed render" in conflict_result.traces[3].validation_failures[0]
+
+
+def test_renderer_without_vision_model_previews_and_selects_with_zero_vision_calls() -> None:
+    patch = [{"op": "replace", "path": "/background", "value": "#abcdef"}]
+    observed_callbacks: list[tuple[dict[str, Any], int]] = []
+
+    async def on_rendered(candidate, artifacts, page_numbers) -> None:
+        del page_numbers
+        observed_callbacks.append((candidate, len(artifacts)))
+
+    model = FakeMainAgent(
+        [
+            ModelResponse(tool_calls=(ToolCall(id="r1", name="render_design", arguments={"patch": patch}),)),
+            ModelResponse(
+                content=json.dumps(
+                    {
+                        "message": "Preview looks great.",
+                        "patch": None,
+                        "selected_render_ref": "render:1",
+                    }
+                )
+            ),
+        ]
+    )
+    renderer = FakeRenderer()
+    harness = Myli(
+        main_model=model,
+        design_spec=DESIGN_SPEC,
+        renderer=renderer,
+        on_rendered_candidate=on_rendered,
+        include_rendered_artifacts_in_main_context=True,
+    )
+
+    result = asyncio.run(harness.run(request="Preview and apply.", design=CURRENT_DESIGN, can_edit=True))
+
+    assert [tool.name for tool in model.requests[0].tools] == ["render_design", "commit_render"]
+    assert result.tool_outcomes[0].result == {"render_ref": "render:1", "changed": True, "reviewed": False}
+    assert result.design == {"background": "#abcdef", "elements": []}
+    assert result.selected_render_ref == "render:1"
+    assert len(renderer.designs) == 1
+    assert observed_callbacks == [({"background": "#abcdef", "elements": []}, 1)]
+    assert [call.purpose for call in result.model_calls] == ["main", "main"]
+    # Multimodal main model still saw the rendered image directly without a vision model.
+    second_step_parts = model.requests[1].messages[-1].content
+    assert isinstance(second_step_parts, tuple)
+    assert any(
+        isinstance(part, ImageMessagePart) and part.label == "Rendered candidate: render:1"
+        for part in second_step_parts
+    )
+
+
+def test_auto_review_renders_false_separates_render_design_from_review_render() -> None:
+    first_patch = [{"op": "replace", "path": "/background", "value": "#111111"}]
+    second_patch = [{"op": "replace", "path": "/background", "value": "#222222"}]
+    vision_requests: list[VisualReviewRequest] = []
+
+    class RecordingVision:
+        async def review(self, request: VisualReviewRequest) -> str:
+            vision_requests.append(request)
+            return f"Visual review #{len(vision_requests)}."
+
+    model = FakeMainAgent(
+        [
+            ModelResponse(tool_calls=(ToolCall(id="r1", name="render_design", arguments={"patch": first_patch}),)),
+            ModelResponse(
+                tool_calls=(
+                    ToolCall(
+                        id="rev1",
+                        name="review_render",
+                        arguments={
+                            "render_ref": "render:1",
+                            "questions": ["Is contrast high enough?"],
+                            "reasoning_level": "deep",
+                        },
+                    ),
+                )
+            ),
+            ModelResponse(tool_calls=(ToolCall(id="r2", name="render_design", arguments={"patch": second_patch}),)),
+            ModelResponse(
+                content=json.dumps(
+                    {
+                        "message": "Applied after review.",
+                        "patch": None,
+                        "selected_render_ref": "render:2",
+                    }
+                )
+            ),
+        ]
+    )
+    renderer = FakeRenderer()
+    harness = Myli(
+        main_model=model,
+        vision_model=RecordingVision(),
+        design_spec=DESIGN_SPEC,
+        renderer=renderer,
+        auto_review_renders=False,
+    )
+
+    result = asyncio.run(harness.run(request="Preview then review.", design=CURRENT_DESIGN, can_edit=True))
+
+    assert [tool.name for tool in model.requests[0].tools] == ["render_design", "review_render", "commit_render"]
+    assert len(renderer.designs) == 2
+    assert len(vision_requests) == 1
+    assert vision_requests[0].reasoning_level == ReasoningLevel.DEEP
+    assert "Is contrast high enough?" in vision_requests[0].prompt
+    assert result.tool_outcomes[0].result == {"render_ref": "render:1", "changed": True, "reviewed": False}
+    assert result.tool_outcomes[1].result == {"render_ref": "render:1", "visual_review": "Visual review #1."}
+    assert result.tool_outcomes[2].result == {"render_ref": "render:2", "changed": True, "reviewed": False}
+    assert result.selected_render_ref == "render:2"
+    assert result.design == {"background": "#222222", "elements": []}
+    # After 3 main-model calls, superseded render:1 and its review_render are both compacted.
+    step3_tool_results = {
+        msg.tool_call_id: json.loads(msg.content or "null")
+        for msg in model.requests[3].messages
+        if msg.role == "tool" and msg.tool_call_id is not None
+    }
+    assert step3_tool_results["r1"]["status"] == "superseded"
+    assert step3_tool_results["rev1"]["status"] == "superseded"
+    assert step3_tool_results["rev1"]["tool"] == "review_render"
+    assert step3_tool_results["r2"] == {"changed": True, "render_ref": "render:2", "reviewed": False}
+
+
+def test_render_design_review_false_opt_out_exposes_review_render_on_demand() -> None:
+    patch = [{"op": "replace", "path": "/background", "value": "#333333"}]
+    vision = FakeVisionAgent()
+    renderer = FakeRenderer()
+
+    model = FakeMainAgent(
+        [
+            ModelResponse(
+                tool_calls=(
+                    ToolCall(
+                        id="r-invalid",
+                        name="render_design",
+                        arguments={"patch": patch, "review": False, "questions": ["Cannot ask?"]},
+                    ),
+                    ToolCall(
+                        id="r-preview",
+                        name="render_design",
+                        arguments={"patch": patch, "review": False},
+                    ),
+                )
+            ),
+            ModelResponse(
+                tool_calls=(ToolCall(id="rev-later", name="review_render", arguments={"render_ref": "render:1"}),)
+            ),
+            ModelResponse(
+                content=json.dumps(
+                    {
+                        "message": "Confirmed.",
+                        "patch": None,
+                        "selected_render_ref": "render:1",
+                    }
+                )
+            ),
+        ]
+    )
+    harness = Myli(
+        main_model=model,
+        vision_model=vision,
+        design_spec=DESIGN_SPEC,
+        renderer=renderer,
+    )
+
+    result = asyncio.run(harness.run(request="Preview first.", design=CURRENT_DESIGN, can_edit=True))
+
+    assert [tool.name for tool in model.requests[0].tools] == ["render_design", "commit_render"]
+    assert "review_render" in {tool.name for tool in model.requests[1].tools}
+    assert result.tool_outcomes[0].status == "rejected"
+    assert "when review is false" in (result.tool_outcomes[0].message or "")
+    assert result.tool_outcomes[1].result == {"render_ref": "render:1", "changed": True, "reviewed": False}
+    assert result.tool_outcomes[2].succeeded
+    assert len(renderer.designs) == 1
+    assert len(vision.reviews) == 1
+    assert result.selected_render_ref == "render:1"

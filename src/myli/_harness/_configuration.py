@@ -32,6 +32,7 @@ from ._types import (
     INSPECT_ASSET_TOOL_NAME,
     RENDER_TOOL_NAME,
     RETRIEVE_EVIDENCE_TOOL_NAME,
+    REVIEW_RENDER_TOOL_NAME,
     SEARCH_NAME_PATTERN,
     TOOL_NAME_PATTERN,
     _ToolConfig,
@@ -67,8 +68,10 @@ class ConfigurationMixin:
 
     def _validate_failure_mode_targets(self) -> None:
         available = {*self._tools, *self._search_providers}
-        if self.renderer is not None and self.vision_model is not None:
+        if self.renderer is not None:
             available.update({RENDER_TOOL_NAME, COMMIT_RENDER_TOOL_NAME})
+            if self.vision_model is not None:
+                available.add(REVIEW_RENDER_TOOL_NAME)
         if self._search_providers and self.vision_model is not None:
             available.add(INSPECT_ASSET_TOOL_NAME)
         if self._compact_render_context or any(config.model_view is not None for config in self._tools.values()):
@@ -80,6 +83,7 @@ class ConfigurationMixin:
     def _validate_tools(self, tools: Sequence[AgentTool]) -> dict[str, _ToolConfig]:
         reserved = {
             RENDER_TOOL_NAME,
+            REVIEW_RENDER_TOOL_NAME,
             COMMIT_RENDER_TOOL_NAME,
             INSPECT_ASSET_TOOL_NAME,
             RETRIEVE_EVIDENCE_TOOL_NAME,

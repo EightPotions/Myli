@@ -578,7 +578,9 @@ class RuntimeMixin:
         render_call_ids = {
             outcome.call_id
             for outcome in state.outcomes
-            if outcome.tool_name == "render_design" and outcome.succeeded and outcome.evidence_ref is not None
+            if outcome.tool_name in {"render_design", "review_render"}
+            and outcome.succeeded
+            and outcome.evidence_ref is not None
         }
         if not render_call_ids:
             return False

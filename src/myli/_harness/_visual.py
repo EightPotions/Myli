@@ -72,25 +72,71 @@ class VisualToolsMixin:
         context: ToolContext,
     ) -> _CallExecution:
         argument_names = set(call.arguments)
-        allowed = {"base_render_ref", "patch", "questions", "page_numbers"}
-        if state.render_review_reasoning_level == "auto":
-            allowed.add("reasoning_level")
+        inline_review_enabled = self.vision_model is not None and self.auto_review_renders
+        allowed = {"base_render_ref", "patch", "page_numbers"}
+        if inline_review_enabled:
+            allowed.update({"review", "questions"})
+            if state.render_review_reasoning_level == "auto":
+                allowed.add("reasoning_level")
         if "patch" not in argument_names or not argument_names.issubset(allowed):
-            if "reasoning_level" in argument_names and state.render_review_reasoning_level != "auto":
+            if "reasoning_level" in argument_names and (
+                not inline_review_enabled or state.render_review_reasoning_level != "auto"
+            ):
+                message = (
+                    "render_design does not run visual review in this configuration; use review_render instead."
+                    if not inline_review_enabled
+                    else "render_design reasoning_level is configured by the application and cannot be overridden."
+                )
                 return self._call_error(
                     state,
                     call,
                     failure_mode,
                     status="rejected",
-                    message="render_design reasoning_level is configured by the application and cannot be overridden.",
+                    message=message,
+                )
+            if not inline_review_enabled and argument_names.intersection({"questions", "review"}):
+                return self._call_error(
+                    state,
+                    call,
+                    failure_mode,
+                    status="rejected",
+                    message=(
+                        "render_design does not run visual review in this configuration; "
+                        "render first and call review_render if visual review is configured."
+                    ),
                 )
             return self._call_error(
                 state,
                 call,
                 failure_mode,
                 status="rejected",
-                message="render_design requires patch and accepts optional base_render_ref, questions, and page_numbers.",
+                message=(
+                    "render_design requires patch and accepts optional base_render_ref, "
+                    "questions, page_numbers, and review."
+                    if inline_review_enabled
+                    else "render_design requires patch and accepts optional base_render_ref and page_numbers."
+                ),
             )
+        should_review = inline_review_enabled
+        if inline_review_enabled and "review" in argument_names:
+            raw_review = call.arguments["review"]
+            if not isinstance(raw_review, bool):
+                return self._call_error(
+                    state,
+                    call,
+                    failure_mode,
+                    status="rejected",
+                    message="render_design review must be boolean.",
+                )
+            should_review = raw_review
+            if not should_review and argument_names.intersection({"questions", "reasoning_level"}):
+                return self._call_error(
+                    state,
+                    call,
+                    failure_mode,
+                    status="rejected",
+                    message="questions and reasoning_level cannot be supplied when review is false.",
+                )
         page_numbers: tuple[int, ...] | None = None
         if "page_numbers" in argument_names:
             raw_pages = call.arguments["page_numbers"]
@@ -116,38 +162,43 @@ class VisualToolsMixin:
                     message="This renderer does not support page_numbers.",
                 )
             page_numbers = tuple(raw_pages)
-        try:
-            questions = self._vision_questions(call.arguments["questions"]) if "questions" in argument_names else ()
-        except (TypeError, ValueError) as exc:
-            return self._call_error(
-                state,
-                call,
-                failure_mode,
-                status="rejected",
-                message=f"Invalid vision questions: {exc}",
-                cause=exc,
-            )
-        try:
-            review_reasoning_level = self._resolve_sub_reasoning_level(
-                configured=state.render_review_reasoning_level,
-                arguments=call.arguments,
-                default_auto=(
-                    ReasoningLevel.DEEP
-                    if questions or (page_numbers is not None and len(page_numbers) > 1)
-                    else ReasoningLevel.FAST
-                ),
-                state=state,
-                tool_name="render_design",
-            )
-        except (TypeError, ValueError) as exc:
-            return self._call_error(
-                state,
-                call,
-                failure_mode,
-                status="rejected",
-                message=str(exc),
-                cause=exc,
-            )
+        questions: tuple[str, ...] = ()
+        review_reasoning_level: ReasoningLevel | None = None
+        if should_review:
+            try:
+                questions = (
+                    self._vision_questions(call.arguments["questions"]) if "questions" in argument_names else ()
+                )
+            except (TypeError, ValueError) as exc:
+                return self._call_error(
+                    state,
+                    call,
+                    failure_mode,
+                    status="rejected",
+                    message=f"Invalid vision questions: {exc}",
+                    cause=exc,
+                )
+            try:
+                review_reasoning_level = self._resolve_sub_reasoning_level(
+                    configured=state.render_review_reasoning_level,
+                    arguments=call.arguments,
+                    default_auto=(
+                        ReasoningLevel.DEEP
+                        if questions or (page_numbers is not None and len(page_numbers) > 1)
+                        else ReasoningLevel.FAST
+                    ),
+                    state=state,
+                    tool_name="render_design",
+                )
+            except (TypeError, ValueError) as exc:
+                return self._call_error(
+                    state,
+                    call,
+                    failure_mode,
+                    status="rejected",
+                    message=str(exc),
+                    cause=exc,
+                )
         base_document: Mapping[str, Any] = state.current_document
         base_document_canonical = state.current_document_canonical
         base_patch: tuple[Mapping[str, Any], ...] = ()
@@ -225,6 +276,7 @@ class VisualToolsMixin:
                 cause=exc,
             )
         state.render_calls += 1
+        review: str | dict[str, Any] | None = None
         try:
             render_result = (
                 self.renderer.render(candidate)  # type: ignore[union-attr]
@@ -245,25 +297,26 @@ class VisualToolsMixin:
                     self.on_rendered_candidate(copy.deepcopy(candidate), artifacts, page_numbers or ()),
                     timeout=self.limits.rendered_candidate_callback_timeout_seconds,
                 )
-            review_prompt = self._render_prompt(state, candidate, questions)
-            if page_numbers is not None:
-                review_prompt += "\nRendered page numbers: " + ", ".join(map(str, page_numbers)) + "."
-            review = await self._review_with_trace(
-                VisualReviewRequest(
-                    images=tuple(
-                        VisualReviewImage(
-                            artifact=artifact,
-                            label=("Rendered design" if page_numbers is None else f"Page {page_numbers[index]}"),
-                        )
-                        for index, artifact in enumerate(artifacts)
+            if should_review:
+                review_prompt = self._render_prompt(state, candidate, questions)
+                if page_numbers is not None:
+                    review_prompt += "\nRendered page numbers: " + ", ".join(map(str, page_numbers)) + "."
+                review = await self._review_with_trace(
+                    VisualReviewRequest(
+                        images=tuple(
+                            VisualReviewImage(
+                                artifact=artifact,
+                                label=("Rendered design" if page_numbers is None else f"Page {page_numbers[index]}"),
+                            )
+                            for index, artifact in enumerate(artifacts)
+                        ),
+                        prompt=review_prompt,
+                        purpose="render_review",
+                        reasoning_level=review_reasoning_level,
                     ),
-                    prompt=review_prompt,
-                    purpose="render_review",
-                    reasoning_level=review_reasoning_level,
-                ),
-                state=state,
-                context=context,
-            )
+                    state=state,
+                    context=context,
+                )
         except asyncio.TimeoutError as exc:
             return self._call_error(
                 state,
@@ -295,15 +348,171 @@ class VisualToolsMixin:
             artifacts=artifacts,
             page_numbers=page_numbers or (),
             render_ref=render_ref,
+            candidate=copy.deepcopy(candidate),
         )
+        if should_review:
+            payload: dict[str, Any] = {
+                "visual_review": review,
+                "render_ref": render_ref,
+                "changed": changed,
+            }
+        else:
+            state.has_unreviewed_render = True
+            payload = {
+                "render_ref": render_ref,
+                "changed": changed,
+                "reviewed": False,
+            }
+        return self._call_success(
+            state,
+            call,
+            failure_mode,
+            payload,
+            retain_context_evidence=self._compact_render_context,
+        )
+
+    async def _review_render(
+        self,
+        call: ToolCall,
+        state: _RunState[TDesign],
+        failure_mode: FailureMode,
+        context: ToolContext,
+    ) -> _CallExecution:
+        argument_names = set(call.arguments)
+        allowed = {"render_ref", "questions"}
+        if state.render_review_reasoning_level == "auto":
+            allowed.add("reasoning_level")
+        if "render_ref" not in argument_names or not argument_names.issubset(allowed):
+            if "reasoning_level" in argument_names and state.render_review_reasoning_level != "auto":
+                return self._call_error(
+                    state,
+                    call,
+                    failure_mode,
+                    status="rejected",
+                    message="review_render reasoning_level is configured by the application and cannot be overridden.",
+                )
+            return self._call_error(
+                state,
+                call,
+                failure_mode,
+                status="rejected",
+                message="review_render requires render_ref and accepts optional questions.",
+            )
+        render_ref = call.arguments["render_ref"]
+        if not isinstance(render_ref, str) or not render_ref:
+            return self._call_error(
+                state,
+                call,
+                failure_mode,
+                status="rejected",
+                message="review_render render_ref must be non-empty text.",
+            )
+        proposal = state.render_proposals.get(render_ref)
+        if proposal is None:
+            return self._call_error(
+                state,
+                call,
+                failure_mode,
+                status="rejected",
+                message="The render_ref does not identify a successful render from this run.",
+            )
+        try:
+            questions = self._vision_questions(call.arguments["questions"]) if "questions" in argument_names else ()
+        except (TypeError, ValueError) as exc:
+            return self._call_error(
+                state,
+                call,
+                failure_mode,
+                status="rejected",
+                message=f"Invalid vision questions: {exc}",
+                cause=exc,
+            )
+        page_numbers = proposal.page_numbers or None
+        try:
+            review_reasoning_level = self._resolve_sub_reasoning_level(
+                configured=state.render_review_reasoning_level,
+                arguments=call.arguments,
+                default_auto=(
+                    ReasoningLevel.DEEP
+                    if questions or (page_numbers is not None and len(page_numbers) > 1)
+                    else ReasoningLevel.FAST
+                ),
+                state=state,
+                tool_name="review_render",
+            )
+        except (TypeError, ValueError) as exc:
+            return self._call_error(
+                state,
+                call,
+                failure_mode,
+                status="rejected",
+                message=str(exc),
+                cause=exc,
+            )
+        if state.render_review_calls >= self.limits.max_render_reviews:
+            return self._call_error(
+                state,
+                call,
+                failure_mode,
+                status="rejected",
+                message="The render review budget is exhausted.",
+            )
+        state.render_review_calls += 1
+        artifacts = proposal.artifacts or (proposal.artifact,)
+        try:
+            candidate = (
+                proposal.candidate
+                if proposal.candidate is not None
+                else self.design_spec.validate_candidate(proposal.document)
+            )
+            review_prompt = self._render_prompt(state, candidate, questions)
+            if page_numbers is not None:
+                review_prompt += "\nRendered page numbers: " + ", ".join(map(str, page_numbers)) + "."
+            review = await self._review_with_trace(
+                VisualReviewRequest(
+                    images=tuple(
+                        VisualReviewImage(
+                            artifact=artifact,
+                            label=("Rendered design" if page_numbers is None else f"Page {page_numbers[index]}"),
+                        )
+                        for index, artifact in enumerate(artifacts)
+                    ),
+                    prompt=review_prompt,
+                    purpose="render_review",
+                    reasoning_level=review_reasoning_level,
+                ),
+                state=state,
+                context=context,
+            )
+        except asyncio.TimeoutError as exc:
+            return self._call_error(
+                state,
+                call,
+                failure_mode,
+                status="timed_out",
+                message="Visual review timed out.",
+                cause=exc,
+            )
+        except asyncio.CancelledError:
+            raise
+        except RunLimitExceeded:
+            raise
+        except Exception as exc:
+            return self._call_error(
+                state,
+                call,
+                failure_mode,
+                status="failed",
+                message="Visual review failed.",
+                cause=exc,
+            )
         return self._call_success(
             state,
             call,
             failure_mode,
             {
-                "visual_review": review,
                 "render_ref": render_ref,
-                "changed": changed,
+                "visual_review": review,
             },
             retain_context_evidence=self._compact_render_context,
         )

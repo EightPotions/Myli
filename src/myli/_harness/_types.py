@@ -29,6 +29,7 @@ from ._helpers import _validate_timeout
 
 
 RENDER_TOOL_NAME = "render_design"
+REVIEW_RENDER_TOOL_NAME = "review_render"
 COMMIT_RENDER_TOOL_NAME = "commit_render"
 INSPECT_ASSET_TOOL_NAME = "inspect_asset"
 RETRIEVE_EVIDENCE_TOOL_NAME = "retrieve_evidence"
@@ -69,6 +70,7 @@ class HarnessLimits:
     provider_retry_base_delay_seconds: float = 0.5
     provider_retry_max_delay_seconds: float = 10.0
     max_renders: int = 3
+    max_render_reviews: int = 6
     max_searches_per_provider: int = 3
     max_search_results: int = 8
     max_asset_inspections: int = 6
@@ -103,6 +105,7 @@ class HarnessLimits:
         positive_ints = (
             "max_model_steps",
             "max_renders",
+            "max_render_reviews",
             "max_searches_per_provider",
             "max_search_results",
             "max_asset_inspections",
@@ -179,6 +182,7 @@ class _RenderProposal:
     artifacts: tuple[RenderedArtifact, ...] = ()
     page_numbers: tuple[int, ...] = ()
     render_ref: str = ""
+    candidate: Any = None
 
 
 @dataclass(slots=True)
@@ -205,6 +209,8 @@ class _RunState(Generic[TDesign]):
     custom_calls: dict[str, int] = field(default_factory=dict)
     search_calls: dict[str, int] = field(default_factory=dict)
     render_calls: int = 0
+    render_review_calls: int = 0
+    has_unreviewed_render: bool = False
     inspection_calls: int = 0
     evidence_count: int = 0
     evidence_retrievals: int = 0

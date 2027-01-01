@@ -40,6 +40,7 @@ from ._types import (
     INSPECT_ASSET_TOOL_NAME,
     MEDIA_TYPE_PATTERN,
     RETRIEVE_EVIDENCE_TOOL_NAME,
+    REVIEW_RENDER_TOOL_NAME,
     _CallExecution,
     _RenderProposal,
     _RunState,
@@ -628,7 +629,10 @@ class ResultMixin:
         return FailureMode.RETURN_ERROR
 
     def _parallel_safe(self, call: ToolCall) -> bool:
-        if call.name in {INSPECT_ASSET_TOOL_NAME, RETRIEVE_EVIDENCE_TOOL_NAME} or call.name in self._search_providers:
+        if (
+            call.name in {INSPECT_ASSET_TOOL_NAME, RETRIEVE_EVIDENCE_TOOL_NAME, REVIEW_RENDER_TOOL_NAME}
+            or call.name in self._search_providers
+        ):
             return True
         config = self._tools.get(call.name)
         return config is not None and config.parallel_safe

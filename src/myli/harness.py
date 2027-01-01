@@ -123,6 +123,7 @@ class Myli(
         asset_review_prompt: AssetPrompt | None = None,
         on_rendered_candidate: Callable[[TDesign, tuple[RenderedArtifact, ...], tuple[int, ...]], Awaitable[None]]
         | None = None,
+        auto_review_renders: bool = True,
         include_rendered_artifacts_in_main_context: bool = False,
         stable_tool_definitions: bool = False,
         model_context_policy: ModelContextPolicy | None = None,
@@ -186,12 +187,13 @@ class Myli(
         if on_rendered_candidate is not None and not callable(on_rendered_candidate):
             raise ConfigurationError("on_rendered_candidate must be callable.")
         self.on_rendered_candidate = on_rendered_candidate
+        if not isinstance(auto_review_renders, bool):
+            raise ConfigurationError("auto_review_renders must be boolean.")
+        self.auto_review_renders = auto_review_renders
         if not isinstance(include_rendered_artifacts_in_main_context, bool):
             raise ConfigurationError("include_rendered_artifacts_in_main_context must be boolean.")
-        if include_rendered_artifacts_in_main_context and (self.renderer is None or self.vision_model is None):
-            raise ConfigurationError(
-                "include_rendered_artifacts_in_main_context requires both renderer and vision_model."
-            )
+        if include_rendered_artifacts_in_main_context and self.renderer is None:
+            raise ConfigurationError("include_rendered_artifacts_in_main_context requires a renderer.")
         self.include_rendered_artifacts_in_main_context = include_rendered_artifacts_in_main_context
         if not isinstance(stable_tool_definitions, bool):
             raise ConfigurationError("stable_tool_definitions must be boolean.")
@@ -219,7 +221,6 @@ class Myli(
                 DefaultModelContextPolicy,
             )
             and self.renderer is not None
-            and self.vision_model is not None
         )
         self.trace_redactor = trace_redactor
         self.parallel_tool_calls = bool(parallel_tool_calls)

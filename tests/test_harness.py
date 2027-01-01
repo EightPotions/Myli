@@ -3927,6 +3927,7 @@ def test_default_reasoning_policy_adapts_across_simple_multi_render_commit_and_v
         vision_model=FakeVisionAgent(),
         design_spec=DESIGN_SPEC,
         renderer=FakeRenderer(),
+        reasoning_policy=DefaultReasoningPolicy(),
     )
 
     result = asyncio.run(harness.run(request="Darken the background.", design=CURRENT_DESIGN, can_edit=True))
@@ -3958,9 +3959,19 @@ def test_top_level_reasoning_level_and_custom_policy_control_main_model_requests
             ModelResponse(content=json.dumps({"message": "Planned fast.", "patch": None})),
         ]
     )
-    harness_default = Myli(main_model=model_complex, design_spec=DESIGN_SPEC)
+    harness_default = Myli(
+        main_model=model_complex,
+        design_spec=DESIGN_SPEC,
+        reasoning_policy=DefaultReasoningPolicy(),
+    )
     asyncio.run(harness_default.run(request=complex_request, design=CURRENT_DESIGN))
     assert model_complex.requests[0].reasoning_level == ReasoningLevel.DEEP
+
+    model_unconfigured = FakeMainAgent([ModelResponse(content=json.dumps({"message": "Default.", "patch": None}))])
+    harness_unconfigured = Myli(main_model=model_unconfigured, design_spec=DESIGN_SPEC)
+    asyncio.run(harness_unconfigured.run(request=complex_request, design=CURRENT_DESIGN))
+    assert harness_unconfigured.reasoning_policy is None
+    assert model_unconfigured.requests[0].reasoning_level is None
 
     model_capped = FakeMainAgent(
         [
@@ -4063,6 +4074,7 @@ def test_sub_call_reasoning_level_can_be_auto_chosen_by_agent_or_user_configured
         renderer=FakeRenderer(),
         asset_search_providers=[library],
         auto_review_renders=True,
+        reasoning_policy=DefaultReasoningPolicy(),
     )
 
     result = asyncio.run(harness.run(request="Inspect and render.", design=CURRENT_DESIGN))
@@ -4855,6 +4867,7 @@ def test_delta_reference_and_structured_render_reviews_enrich_vision_context() -
         renderer=LayoutRenderer(),
         render_review_schema=DEFAULT_VISUAL_REVIEW_SCHEMA,
         render_review_schema_name="poster_review",
+        reasoning_policy=DefaultReasoningPolicy(),
     )
 
     result = asyncio.run(

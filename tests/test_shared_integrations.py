@@ -442,12 +442,15 @@ def test_responses_adapters_translate_provider_errors_and_capture_vision_usage()
         ]
     )
 
+    main_options_seen: list[dict] = []
+    vision_options_seen: list[dict] = []
+
     async def main_create(**options):
-        del options
+        main_options_seen.append(options)
         return next(main_turns)
 
     async def vision_create(**options):
-        del options
+        vision_options_seen.append(options)
         return SimpleNamespace(
             id="resp-vision-1",
             model="gpt-vision",
@@ -485,6 +488,8 @@ def test_responses_adapters_translate_provider_errors_and_capture_vision_usage()
     result = asyncio.run(harness.run(request="Inspect.", design={}))
 
     assert result.message == "Reviewed."
+    assert all("reasoning" not in opts and "include" not in opts for opts in main_options_seen)
+    assert vision_options_seen[0]["reasoning"] == {"effort": "none"}
     vision_calls = [call for call in result.model_calls if call.purpose == "render_review"]
     assert len(vision_calls) == 1
     assert vision_calls[0].input_tokens == 120

@@ -435,7 +435,7 @@ class RuntimeMixin:
             raise ConfigurationError("main_model must implement async complete().")
         if not callable(getattr(self.model_context_policy, "prepare", None)):
             raise ConfigurationError("model_context_policy must implement prepare().")
-        if not callable(getattr(self.reasoning_policy, "select", None)):
+        if self.reasoning_policy is not None and not callable(getattr(self.reasoning_policy, "select", None)):
             raise ConfigurationError("reasoning_policy must implement select().")
         if self.vision_model is not None and not callable(getattr(self.vision_model, "review", None)):
             raise ConfigurationError("vision_model must implement async review().")
@@ -465,6 +465,8 @@ class RuntimeMixin:
         validation_failures: Sequence[str],
         protocol_failures: Sequence[str],
     ) -> ReasoningLevel | None:
+        if self.reasoning_policy is None:
+            return state.reasoning_level
         trusted_policy = type(self.reasoning_policy) in {
             DefaultReasoningPolicy,
             FixedReasoningPolicy,

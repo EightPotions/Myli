@@ -940,3 +940,91 @@ def test_litellm_adapters_map_per_request_reasoning_level() -> None:
         )
 
     assert [call["reasoning_effort"] for call in vision_calls] == ["none", "low", "high"]
+
+
+def test_myli_omits_reasoning_effort_by_default_and_forwards_effort_maps() -> None:
+    main_calls: list[dict] = []
+    vision_calls: list[dict] = []
+
+    async def main_completion(**kwargs):
+        main_calls.append(kwargs)
+        if len(main_calls) == 1:
+            return {
+                "choices": [
+                    {
+                        "message": {
+                            "content": None,
+                            "tool_calls": [
+                                {
+                                    "id": "r1",
+                                    "type": "function",
+                                    "function": {"name": "render_design", "arguments": '{"patch":[]}'},
+                                }
+                            ],
+                        }
+                    }
+                ]
+            }
+        return {"choices": [{"message": {"content": '{"message":"Done.","patch":null}'}}]}
+
+    async def vision_completion(**kwargs):
+        vision_calls.append(kwargs)
+        return {"choices": [{"message": {"content": "Looks fine."}}]}
+
+    async def render(design: dict) -> RenderedArtifact:
+        del design
+        return RenderedArtifact(b"png", "image/png")
+
+    spec = DesignSpec[dict](
+        name="poster",
+        schema={"type": "object"},
+        validator=lambda value: value,
+        serializer=lambda value: value,
+    )
+    harness = Myli(
+        design_spec=spec,
+        main_model=LiteLLMMainModel(
+            model="openai/gpt-4o",
+            options={"reasoning_effort": "medium"},
+            completion=main_completion,
+        ),
+        vision_model=LiteLLMVisionModel(
+            model="openai/gpt-4o",
+            completion=vision_completion,
+        ),
+        renderer=FunctionRenderer(render),
+        auto_review_renders=True,
+    )
+    result = asyncio.run(harness.run(request="Inspect.", design={}))
+
+    assert result.message == "Done."
+    # Explicit model_options reasoning_effort is preserved, and vision call omits reasoning_effort.
+    assert main_calls[0]["reasoning_effort"] == "medium"
+    assert main_calls[1]["reasoning_effort"] == "medium"
+    assert "reasoning_effort" not in vision_calls[0]
+
+    mapped_harness = Myli(
+        model="openai/main",
+        vision_model="openai/vision",
+        reasoning_effort_map={ReasoningLevel.OFF: None, ReasoningLevel.FAST: "minimal"},
+        vision_reasoning_effort_map={ReasoningLevel.FAST: "low"},
+        design_spec=spec,
+    )
+    assert isinstance(mapped_harness.main_model, LiteLLMMainModel)
+    assert isinstance(mapped_harness.vision_model, LiteLLMVisionModel)
+    assert mapped_harness.main_model.reasoning_effort_map[ReasoningLevel.OFF] is None
+    assert mapped_harness.main_model.reasoning_effort_map[ReasoningLevel.FAST] == "minimal"
+    assert mapped_harness.vision_model.reasoning_effort_map[ReasoningLevel.FAST] == "low"
+
+    with pytest.raises(ConfigurationError, match="cannot be combined with an injected main_model"):
+        Myli(
+            main_model=LiteLLMMainModel(model="openai/main", completion=main_completion),
+            reasoning_effort_map={ReasoningLevel.FAST: "low"},
+            design_spec=spec,
+        )
+    with pytest.raises(ConfigurationError, match="require vision_model"):
+        Myli(
+            model="openai/main",
+            vision_reasoning_effort_map={ReasoningLevel.FAST: "low"},
+            design_spec=spec,
+        )

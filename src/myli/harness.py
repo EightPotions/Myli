@@ -46,7 +46,6 @@ from .contracts import (
     CandidatePolicy,
     CandidateValidator,
     DefaultModelContextPolicy,
-    DefaultReasoningPolicy,
     DesignRenderer,
     DesignSpec,
     EventHandler,
@@ -114,6 +113,8 @@ class Myli(
         vision_api_key: str | None = None,
         model_options: Mapping[str, Any] | None = None,
         vision_options: Mapping[str, Any] | None = None,
+        reasoning_effort_map: Mapping[ReasoningLevel | str, str | None] | None = None,
+        vision_reasoning_effort_map: Mapping[ReasoningLevel | str, str | None] | None = None,
         output_mode: Literal["structured", "json", "text"] = "structured",
         strict_schema: bool = False,
         asset_search_providers: Sequence[AssetSearchProvider] = (),
@@ -159,9 +160,10 @@ class Myli(
                 options=model_options,
                 output_mode=output_mode,
                 strict_schema=strict_schema,
+                reasoning_effort_map=reasoning_effort_map,
             )
         else:
-            if any(value is not None for value in (base_url, api_key, model_options)):
+            if any(value is not None for value in (base_url, api_key, model_options, reasoning_effort_map)):
                 raise ConfigurationError("LiteLLM connection settings cannot be combined with an injected main_model.")
             resolved_main = main_model
 
@@ -174,13 +176,22 @@ class Myli(
                 options=vision_options,
                 system_prompt=vision_prompt,
                 strict_schema=strict_schema,
+                reasoning_effort_map=(
+                    vision_reasoning_effort_map if vision_reasoning_effort_map is not None else reasoning_effort_map
+                ),
             )
         elif vision_model is not None:
-            if any(value is not None for value in (vision_base_url, vision_api_key, vision_options)):
+            if any(
+                value is not None
+                for value in (vision_base_url, vision_api_key, vision_options, vision_reasoning_effort_map)
+            ):
                 raise ConfigurationError("LiteLLM vision settings cannot be combined with an injected vision_model.")
             resolved_vision = vision_model
         else:
-            if any(value is not None for value in (vision_base_url, vision_api_key, vision_options)):
+            if any(
+                value is not None
+                for value in (vision_base_url, vision_api_key, vision_options, vision_reasoning_effort_map)
+            ):
                 raise ConfigurationError("LiteLLM vision settings require vision_model.")
             resolved_vision = None
 
@@ -242,7 +253,7 @@ class Myli(
             if reasoning_level is None
             else _coerce_reasoning_level_config(reasoning_level, name="reasoning_level")
         )
-        self.reasoning_policy = DefaultReasoningPolicy() if reasoning_policy is None else reasoning_policy
+        self.reasoning_policy: ReasoningPolicy | None = reasoning_policy
         self.render_review_reasoning_level = _coerce_reasoning_setting(
             render_review_reasoning_level,
             name="render_review_reasoning_level",

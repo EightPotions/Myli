@@ -45,15 +45,15 @@ from ._types import (
 
 
 class VisualToolsMixin:
-    @staticmethod
     def _resolve_sub_reasoning_level(
+        self,
         *,
         configured: ReasoningSetting,
         arguments: Mapping[str, Any],
         default_auto: ReasoningLevel,
         state: _RunState[Any],
         tool_name: str,
-    ) -> ReasoningLevel:
+    ) -> ReasoningLevel | None:
         has_argument = "reasoning_level" in arguments
         if configured != "auto":
             if has_argument:
@@ -66,6 +66,8 @@ class VisualToolsMixin:
             if not isinstance(raw, str):
                 raise ValueError(f"{tool_name} reasoning_level must be off, fast, or deep.")
             return _coerce_reasoning_level(raw, name=f"{tool_name} reasoning_level")
+        if self.reasoning_policy is None and state.reasoning_level is None:
+            return None
         if state.reasoning_level is not None:
             return _min_reasoning_level(default_auto, state.reasoning_level)
         return default_auto

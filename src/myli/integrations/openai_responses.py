@@ -200,7 +200,6 @@ class OpenAIResponsesMainModel:
             "max_output_tokens": self.max_tokens,
             "text": {"format": {"type": "json_object"}},
             "store": False,
-            "include": ["reasoning.encrypted_content"],
         }
         resolved_effort = (
             self.reasoning_effort_map[request.reasoning_level]
@@ -209,6 +208,8 @@ class OpenAIResponsesMainModel:
         )
         if resolved_effort is not None:
             options["reasoning"] = {"effort": resolved_effort}
+            if resolved_effort != "none":
+                options["include"] = ["reasoning.encrypted_content"]
         if request.tools:
             options["tools"] = [
                 {

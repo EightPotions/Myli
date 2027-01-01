@@ -637,3 +637,52 @@ def test_myli_reuses_main_model_endpoint_for_vision_by_default() -> None:
     assert isinstance(harness.vision_model, LiteLLMVisionModel)
     assert harness.vision_model.model == "ollama/llava"
     assert harness.vision_model.base_url == "http://localhost:11434"
+
+
+def test_litellm_main_omits_empty_tools_and_supports_strict_schema_flag() -> None:
+    calls = []
+
+    async def completion(**kwargs):
+        calls.append(kwargs)
+        return {"choices": [{"message": {"content": '{"message":"Done.","patch":null}'}}]}
+
+    client = LiteLLMMainModel(
+        model="openai/test",
+        strict_schema=False,
+        completion=completion,
+    )
+    request = ModelRequest(
+        messages=(Message(role="user", content="Review."),),
+        tools=(),
+        output_schema={"type": "object", "properties": {"value": {}}},
+    )
+    asyncio.run(client.complete(request))
+
+    assert "tools" not in calls[0]
+    assert calls[0]["response_format"]["json_schema"]["strict"] is False
+
+
+def test_litellm_vision_supports_strict_schema_flag() -> None:
+    calls = []
+
+    async def completion(**kwargs):
+        calls.append(kwargs)
+        return {"choices": [{"message": {"content": '{"summary":"Looks good."}'}}]}
+
+    vision = LiteLLMVisionModel(
+        model="openai/vision-test",
+        strict_schema=False,
+        completion=completion,
+    )
+    review = asyncio.run(
+        vision.review(
+            VisualReviewRequest(
+                images=(VisualReviewImage(RenderedArtifact(b"png", "image/png")),),
+                prompt="Review.",
+                response_schema={"type": "object", "properties": {"summary": {"type": "string"}}},
+            )
+        )
+    )
+
+    assert calls[0]["response_format"]["json_schema"]["strict"] is False
+    assert review == {"summary": "Looks good."}

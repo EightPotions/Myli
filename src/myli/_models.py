@@ -118,10 +118,13 @@ class LiteLLMMainModel:
         options: Mapping[str, Any] | None = None,
         cache_control_injection_points: Sequence[Mapping[str, Any]] | None = None,
         output_mode: OutputMode = "structured",
+        strict_schema: bool = True,
         completion: CompletionFunction | None = None,
     ) -> None:
         if output_mode not in {"structured", "json", "text"}:
             raise ConfigurationError("output_mode must be structured, json, or text.")
+        if not isinstance(strict_schema, bool):
+            raise ConfigurationError("strict_schema must be boolean.")
         self._client = _CompletionClient(
             model=model,
             base_url=base_url,
@@ -131,6 +134,7 @@ class LiteLLMMainModel:
         self.model = self._client.model
         self.base_url = self._client.base_url
         self.output_mode = output_mode
+        self.strict_schema = strict_schema
         self.options = _validated_options(
             options,
             reserved=_RESERVED_MAIN_KWARGS,
@@ -148,16 +152,17 @@ class LiteLLMMainModel:
         call_kwargs: dict[str, Any] = {
             **self.options,
             "messages": [_message_to_backend(message) for message in request.messages],
-            "tools": [_tool_to_backend(tool) for tool in sorted(request.tools, key=_tool_order)],
             "stream": False,
         }
+        if request.tools:
+            call_kwargs["tools"] = [_tool_to_backend(tool) for tool in sorted(request.tools, key=_tool_order)]
         if self.output_mode == "structured":
             call_kwargs["response_format"] = {
                 "type": "json_schema",
                 "json_schema": {
                     "name": "myli_design_response",
                     "schema": canonical_json_value(request.output_schema),
-                    "strict": True,
+                    "strict": self.strict_schema,
                 },
             }
         elif self.output_mode == "json":
@@ -184,8 +189,11 @@ class LiteLLMVisionModel:
         options: Mapping[str, Any] | None = None,
         cache_control_injection_points: Sequence[Mapping[str, Any]] | None = None,
         system_prompt: str = DEFAULT_VISION_SYSTEM_PROMPT,
+        strict_schema: bool = True,
         completion: CompletionFunction | None = None,
     ) -> None:
+        if not isinstance(strict_schema, bool):
+            raise ConfigurationError("strict_schema must be boolean.")
         self._client = _CompletionClient(
             model=model,
             base_url=base_url,
@@ -195,6 +203,7 @@ class LiteLLMVisionModel:
         self.model = self._client.model
         self.base_url = self._client.base_url
         self.system_prompt = _required_text(system_prompt, name="vision_prompt")
+        self.strict_schema = strict_schema
         self.options = _validated_options(
             options,
             reserved=_RESERVED_VISION_KWARGS,
@@ -259,7 +268,7 @@ class LiteLLMVisionModel:
                 "json_schema": {
                     "name": request.response_schema_name,
                     "schema": canonical_json_value(request.response_schema),
-                    "strict": True,
+                    "strict": self.strict_schema,
                 },
             }
 

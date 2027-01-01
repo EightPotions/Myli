@@ -191,6 +191,7 @@ class _RunState(Generic[TDesign]):
     input_artifact_locks: dict[str, asyncio.Lock] = field(default_factory=dict)
     assets: dict[str, Asset] = field(default_factory=dict)
     preview_cache: dict[str, RenderedArtifact] = field(default_factory=dict)
+    preview_locks: dict[str, asyncio.Lock] = field(default_factory=dict)
     outcomes: list[ToolOutcome] = field(default_factory=list)
     call_ids: set[str] = field(default_factory=set)
     custom_calls: dict[str, int] = field(default_factory=dict)

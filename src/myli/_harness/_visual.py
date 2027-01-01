@@ -472,46 +472,50 @@ class VisualToolsMixin:
                 message="The asset inspection budget is exhausted.",
             )
         if artifact is None:
-            if asset.preview is not None:
-                artifact = asset.preview
-            else:
-                try:
-                    artifact = await asyncio.wait_for(
-                        asset.preview_loader(),  # type: ignore[misc]
-                        timeout=self.limits.asset_load_timeout_seconds,
-                    )
-                except asyncio.TimeoutError as exc:
-                    return self._call_error(
-                        state,
-                        call,
-                        failure_mode,
-                        status="timed_out",
-                        message="Asset preview loading timed out.",
-                        cause=exc,
-                    )
-                except asyncio.CancelledError:
-                    raise
-                except Exception as exc:
-                    return self._call_error(
-                        state,
-                        call,
-                        failure_mode,
-                        status="failed",
-                        message="Asset preview loading failed.",
-                        cause=exc,
-                    )
-            try:
-                self._validate_artifact(artifact)
-            except Exception as exc:
-                return self._call_error(
-                    state,
-                    call,
-                    failure_mode,
-                    status="failed",
-                    message=f"The loaded asset preview is invalid: {exc}",
-                    cause=exc,
-                )
-            state.preview_cache[reference] = artifact
+            lock = state.preview_locks.setdefault(reference, asyncio.Lock())
+            async with lock:
+                artifact = state.preview_cache.get(reference)
+                if artifact is None:
+                    if asset.preview is not None:
+                        artifact = asset.preview
+                    else:
+                        try:
+                            artifact = await asyncio.wait_for(
+                                asset.preview_loader(),  # type: ignore[misc]
+                                timeout=self.limits.asset_load_timeout_seconds,
+                            )
+                        except asyncio.TimeoutError as exc:
+                            return self._call_error(
+                                state,
+                                call,
+                                failure_mode,
+                                status="timed_out",
+                                message="Asset preview loading timed out.",
+                                cause=exc,
+                            )
+                        except asyncio.CancelledError:
+                            raise
+                        except Exception as exc:
+                            return self._call_error(
+                                state,
+                                call,
+                                failure_mode,
+                                status="failed",
+                                message="Asset preview loading failed.",
+                                cause=exc,
+                            )
+                    try:
+                        self._validate_artifact(artifact)
+                    except Exception as exc:
+                        return self._call_error(
+                            state,
+                            call,
+                            failure_mode,
+                            status="failed",
+                            message=f"The loaded asset preview is invalid: {exc}",
+                            cause=exc,
+                        )
+                    state.preview_cache[reference] = artifact
         if state.inspection_calls >= self.limits.max_asset_inspections:
             return self._call_error(
                 state,

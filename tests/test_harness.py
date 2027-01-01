@@ -3707,3 +3707,100 @@ def test_vision_model_retries_transient_provider_errors_and_callback_times_out()
     )
     timeout_result = asyncio.run(timeout_harness.run(request="Render.", design=CURRENT_DESIGN))
     assert timeout_result.tool_outcomes[0].status == "timed_out"
+
+
+def test_parallel_read_only_builtins_deduplicate_preview_load_and_report_wall_clock_latency() -> None:
+    load_calls = 0
+    active_reviews = 0
+    max_active_reviews = 0
+
+    async def preview_loader() -> RenderedArtifact:
+        nonlocal load_calls
+        load_calls += 1
+        await asyncio.sleep(0.02)
+        return RenderedArtifact(b"shared-preview", "image/png")
+
+    class ConcurrentVision:
+        async def review(self, request: VisualReviewRequest) -> str:
+            nonlocal active_reviews, max_active_reviews
+            del request
+            active_reviews += 1
+            max_active_reviews = max(max_active_reviews, active_reviews)
+            await asyncio.sleep(0.05)
+            active_reviews -= 1
+            return "Clear."
+
+    library = FakeSearch(
+        "library",
+        [Asset(id="img-1", uri="asset://img-1", kind="photo", preview_loader=preview_loader)],
+    )
+
+    def inspect_twice_then_render(request: ModelRequest) -> ModelResponse:
+        ref = searched_asset_ref(request, source="library", asset_id="img-1")
+        return ModelResponse(
+            tool_calls=(
+                ToolCall(id="inspect-1", name="inspect_asset", arguments={"asset_ref": ref, "questions": ["Q1?"]}),
+                ToolCall(id="inspect-2", name="inspect_asset", arguments={"asset_ref": ref, "questions": ["Q2?"]}),
+                ToolCall(id="render-1", name="render_design", arguments={"patch": []}),
+            )
+        )
+
+    model = FakeMainAgent(
+        [
+            ModelResponse(
+                tool_calls=(ToolCall(id="search-1", name="search_assets_library", arguments={"query": "photo"}),)
+            ),
+            inspect_twice_then_render,
+            ModelResponse(content=json.dumps({"message": "Done.", "patch": None})),
+        ]
+    )
+    harness = Myli(
+        main_model=model,
+        vision_model=ConcurrentVision(),
+        design_spec=DESIGN_SPEC,
+        renderer=FakeRenderer(),
+        asset_search_providers=[library],
+        parallel_tool_calls=True,
+    )
+
+    result = asyncio.run(harness.run(request="Inspect and render.", design=CURRENT_DESIGN))
+
+    assert result.message == "Done."
+    assert load_calls == 1
+    assert max_active_reviews == 2
+    batch_trace = result.traces[1]
+    assert [outcome.call_id for outcome in batch_trace.tool_outcomes] == ["inspect-1", "inspect-2", "render-1"]
+    individual_sum = sum(outcome.latency_seconds or 0.0 for outcome in batch_trace.tool_outcomes)
+    assert (batch_trace.tool_latency_seconds or 0.0) < individual_sum
+
+
+def test_visible_lazy_input_artifacts_load_concurrently_in_order() -> None:
+    active_loads = 0
+    max_active_loads = 0
+
+    def make_loader(payload: bytes):
+        async def _load() -> RenderedArtifact:
+            nonlocal active_loads, max_active_loads
+            active_loads += 1
+            max_active_loads = max(max_active_loads, active_loads)
+            await asyncio.sleep(0.03)
+            active_loads -= 1
+            return RenderedArtifact(payload, "image/png")
+
+        return _load
+
+    model = FakeMainAgent([ModelResponse(content=json.dumps({"message": "Seen.", "patch": None}))])
+    harness = Myli(main_model=model, design_spec=DESIGN_SPEC)
+    inputs = [
+        InputArtifact(id="first", loader=make_loader(b"one"), include_in_main_context=True),
+        InputArtifact(id="second", loader=make_loader(b"two"), include_in_main_context=True),
+    ]
+
+    result = asyncio.run(harness.run(request="Compare inputs.", design=CURRENT_DESIGN, input_artifacts=inputs))
+
+    assert result.message == "Seen."
+    assert max_active_loads == 2
+    parts = model.requests[0].messages[-1].content
+    assert isinstance(parts, tuple)
+    labels = [part.label for part in parts if isinstance(part, ImageMessagePart)]
+    assert labels == ["Input artifact: first", "Input artifact: second"]

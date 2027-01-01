@@ -54,7 +54,7 @@ class ToolExecutionMixin:
         step_id: str,
         on_event: EventHandler | None,
     ) -> tuple[tuple[_CallExecution, ...], float]:
-        parallel = self.parallel_tool_calls and len(calls) > 1 and all(self._parallel_safe(call) for call in calls)
+        batch_started = time.perf_counter()
         batch_id = f"{step_id}:tools"
         batch_metadata = tuple(
             _ToolBatchMetadata(
@@ -66,42 +66,57 @@ class ToolExecutionMixin:
             )
             for index in range(len(calls))
         )
-        if parallel:
-            for call in calls:
-                await self._tool_started(call, state, step, step_id, on_event)
-            tasks = [
-                asyncio.create_task(self._invoke_tool(call, state, metadata))
-                for call, metadata in zip(calls, batch_metadata)
-            ]
-            try:
-                executions = await asyncio.gather(*tasks)
-            except BaseException:
-                for task in tasks:
-                    task.cancel()
-                await asyncio.gather(*tasks, return_exceptions=True)
-                raise
-            for execution in executions:
-                self._record_tool_result(state, execution.outcome)
-                self._unrecord_deferred_tool_call(state, execution.outcome)
-                state.outcomes.append(execution.outcome)
-                await self._tool_finished(
-                    execution.outcome,
-                    step=step,
-                    step_id=step_id,
-                    on_event=on_event,
-                )
-            return tuple(executions), sum(execution.outcome.latency_seconds or 0.0 for execution in executions)
-
         executions: list[_CallExecution] = []
-        total_latency = 0.0
-        for call, metadata in zip(calls, batch_metadata):
+        cursor = 0
+        total = len(calls)
+        while cursor < total:
+            if self.parallel_tool_calls and self._parallel_safe(calls[cursor]):
+                end = cursor + 1
+                while end < total and self._parallel_safe(calls[end]):
+                    end += 1
+                if end - cursor > 1:
+                    group_calls = calls[cursor:end]
+                    group_metadata = batch_metadata[cursor:end]
+                    for call in group_calls:
+                        await self._tool_started(call, state, step, step_id, on_event)
+                    tasks = [
+                        asyncio.create_task(self._invoke_tool(call, state, metadata))
+                        for call, metadata in zip(group_calls, group_metadata)
+                    ]
+                    try:
+                        group_executions = await asyncio.gather(*tasks)
+                    except BaseException:
+                        for task in tasks:
+                            task.cancel()
+                        await asyncio.gather(*tasks, return_exceptions=True)
+                        raise
+                    fatal = False
+                    for execution in group_executions:
+                        executions.append(execution)
+                        self._record_tool_result(state, execution.outcome)
+                        self._unrecord_deferred_tool_call(state, execution.outcome)
+                        state.outcomes.append(execution.outcome)
+                        await self._tool_finished(
+                            execution.outcome,
+                            step=step,
+                            step_id=step_id,
+                            on_event=on_event,
+                        )
+                        if not execution.outcome.succeeded and execution.failure_mode is FailureMode.RAISE:
+                            fatal = True
+                    if fatal:
+                        break
+                    cursor = end
+                    continue
+
+            call = calls[cursor]
+            metadata = batch_metadata[cursor]
             await self._tool_started(call, state, step, step_id, on_event)
             execution = await self._invoke_tool(call, state, metadata)
             executions.append(execution)
             self._record_tool_result(state, execution.outcome)
             self._unrecord_deferred_tool_call(state, execution.outcome)
             state.outcomes.append(execution.outcome)
-            total_latency += execution.outcome.latency_seconds or 0.0
             await self._tool_finished(
                 execution.outcome,
                 step=step,
@@ -110,7 +125,8 @@ class ToolExecutionMixin:
             )
             if not execution.outcome.succeeded and execution.failure_mode is FailureMode.RAISE:
                 break
-        return tuple(executions), total_latency
+            cursor += 1
+        return tuple(executions), time.perf_counter() - batch_started
 
     async def _invoke_tool(
         self,

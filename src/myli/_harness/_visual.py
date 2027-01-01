@@ -8,14 +8,17 @@ from collections.abc import Mapping
 from itertools import islice
 from typing import Any
 
-from .._json import validate_json_value
+from .._json import canonical_json_dumps, validate_json_value
 from ..contracts import (
     Asset,
     AssetSearchProvider,
     FailureMode,
+    ImageMessagePart,
+    MessageContent,
     ReasoningLevel,
     ReasoningSetting,
     TDesign,
+    TextMessagePart,
     ToolCall,
     ToolContext,
     VisualReviewImage,
@@ -363,12 +366,30 @@ class VisualToolsMixin:
                 "changed": changed,
                 "reviewed": False,
             }
+        model_content: MessageContent = None
+        if self.include_rendered_artifacts_in_main_context:
+            model_content = (
+                TextMessagePart(canonical_json_dumps(payload)),
+                *(
+                    ImageMessagePart(
+                        artifact=artifact,
+                        label=(
+                            f"Rendered candidate: {render_ref}"
+                            if not page_numbers
+                            else f"Rendered candidate: {render_ref}, page {page_numbers[index]}"
+                        ),
+                        detail=self.rendered_artifact_detail,
+                    )
+                    for index, artifact in enumerate(artifacts)
+                ),
+            )
         return self._call_success(
             state,
             call,
             failure_mode,
             payload,
             retain_context_evidence=self._compact_render_context,
+            model_content=model_content,
         )
 
     async def _review_render(

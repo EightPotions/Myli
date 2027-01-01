@@ -798,7 +798,7 @@ class InputArtifact:
     metadata: Mapping[str, Any] = field(default_factory=dict, compare=False)
     artifact: RenderedArtifact | None = field(default=None, repr=False, compare=False)
     loader: InputArtifactLoader | None = field(default=None, repr=False, compare=False)
-    include_in_main_context: bool = False
+    include_in_main_context: bool = True
     detail: ImageDetail = "auto"
     run_id: str | None = None
 

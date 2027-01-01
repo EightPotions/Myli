@@ -39,6 +39,7 @@ from myli import (
     ReasoningLevel,
     RenderedArtifact,
     RunLimitExceeded,
+    TextMessagePart,
     ToolCall,
     ToolContext,
     ToolExecutionError,
@@ -251,11 +252,18 @@ def normalize_background_in_place(value: dict[str, Any]) -> dict[str, Any]:
     return value
 
 
+def tool_message_json(content: Any) -> Any:
+    if isinstance(content, tuple):
+        text = "\n".join(part.text for part in content if isinstance(part, TextMessagePart))
+        return json.loads(text)
+    return json.loads(content or "null")
+
+
 def searched_asset_ref(request: ModelRequest, *, source: str, asset_id: str) -> str:
     for message in reversed(request.messages):
         if message.role != "tool" or message.content is None:
             continue
-        payload = json.loads(message.content)
+        payload = tool_message_json(message.content)
         if payload.get("source") != source:
             continue
         for asset in payload["assets"]:
@@ -268,7 +276,7 @@ def latest_render_ref(request: ModelRequest) -> str:
     for message in reversed(request.messages):
         if message.role != "tool" or message.content is None:
             continue
-        payload = json.loads(message.content)
+        payload = tool_message_json(message.content)
         render_ref = payload.get("render_ref")
         if isinstance(render_ref, str):
             return render_ref
@@ -279,7 +287,7 @@ def first_render_ref(request: ModelRequest) -> str:
     for message in request.messages:
         if message.role != "tool" or message.content is None:
             continue
-        payload = json.loads(message.content)
+        payload = tool_message_json(message.content)
         render_ref = payload.get("render_ref")
         if isinstance(render_ref, str):
             return render_ref
@@ -327,7 +335,7 @@ def test_agent_can_return_advice_without_editing() -> None:
     assert result.design is None
     assert result.changed is False
     assert result.patch is None
-    assert [tool.name for tool in model.requests[0].tools] == ["render_design", "commit_render"]
+    assert [tool.name for tool in model.requests[0].tools] == ["render_design", "review_render", "commit_render"]
     assert model.requests[0].output_schema["required"] == ["message", "patch"]
 
 
@@ -642,6 +650,7 @@ def test_agent_can_render_review_and_return_a_validated_edit() -> None:
         vision_model=vision,
         design_spec=DESIGN_SPEC,
         renderer=renderer,
+        auto_review_renders=True,
     )
     result = asyncio.run(
         harness.run(
@@ -660,7 +669,7 @@ def test_agent_can_render_review_and_return_a_validated_edit() -> None:
     assert "Make the background warmer" in vision.reviews[0][1]
     assert "Is the title still the strongest element?" in vision.reviews[0][1]
     assert "Does the warmer background reduce contrast?" in vision.reviews[0][1]
-    assert json.loads(model.requests[1].messages[-1].content)["visual_review"]
+    assert tool_message_json(model.requests[1].messages[-1].content)["visual_review"]
     assert [event.kind for event in events] == [
         "run.started",
         "model.started",
@@ -758,6 +767,7 @@ def test_run_accounts_for_main_and_vision_model_usage() -> None:
         vision_model=LiteLLMVisionModel(model="anthropic/vision-test", completion=vision_completion),
         design_spec=DESIGN_SPEC,
         renderer=FakeRenderer(),
+        auto_review_renders=True,
     )
 
     result = asyncio.run(harness.run(request="Review the current design.", design=CURRENT_DESIGN))
@@ -825,6 +835,7 @@ def test_failed_vision_requests_are_traced_and_retries_are_counted() -> None:
         vision_model=FailingOnceVisionAgent(),
         design_spec=DESIGN_SPEC,
         renderer=FakeRenderer(),
+        auto_review_renders=True,
     )
 
     result = asyncio.run(harness.run(request="Retry the visual review.", design=CURRENT_DESIGN))
@@ -858,6 +869,7 @@ def test_structured_vision_review_remains_an_object_in_tool_results() -> None:
         vision_model=FakeStructuredVisionAgent(),
         design_spec=DESIGN_SPEC,
         renderer=FakeRenderer(),
+        auto_review_renders=True,
     )
 
     result = asyncio.run(harness.run(request="Inspect it.", design=CURRENT_DESIGN))
@@ -965,6 +977,7 @@ def test_application_tool_can_load_registered_inputs_once_per_run() -> None:
                     description="Latest user attachment 1.",
                     metadata={"attachment_number": 1, "message_scope": "latest"},
                     loader=load_attachment,
+                    include_in_main_context=False,
                 ),
             ),
         )
@@ -1043,6 +1056,7 @@ def test_successful_render_can_be_included_directly_in_main_model_context() -> N
         vision_model=FakeVisionAgent(),
         design_spec=DESIGN_SPEC,
         renderer=FakeRenderer(),
+        auto_review_renders=True,
         include_rendered_artifacts_in_main_context=True,
     )
 
@@ -1286,6 +1300,7 @@ def test_render_can_select_pages_for_visual_review() -> None:
         design_spec=DESIGN_SPEC,
         renderer=renderer,
         tools=(capture,),
+        auto_review_renders=True,
         include_rendered_artifacts_in_main_context=True,
     )
 
@@ -1418,6 +1433,7 @@ def test_render_callback_runs_before_visual_review() -> None:
         design_spec=DESIGN_SPEC,
         renderer=renderer,
         on_rendered_candidate=on_rendered,
+        auto_review_renders=True,
     )
 
     asyncio.run(harness.run(request="Review it.", design=CURRENT_DESIGN))
@@ -1830,6 +1846,7 @@ def test_invalid_vision_questions_are_rejected_before_rendering() -> None:
         vision_model=vision,
         design_spec=DESIGN_SPEC,
         renderer=renderer,
+        auto_review_renders=True,
     )
 
     result = asyncio.run(harness.run(request="Inspect the design.", design=CURRENT_DESIGN))
@@ -2413,6 +2430,7 @@ def test_multiple_asset_search_tools_and_preview_inspection_share_approved_asset
     tool_names = [tool.name for tool in model.requests[0].tools]
     assert tool_names == [
         "render_design",
+        "review_render",
         "commit_render",
         "search_assets_icons",
         "search_assets_stock",
@@ -2489,6 +2507,7 @@ def test_asset_search_supports_non_image_assets_and_visual_previews() -> None:
 
     assert [tool.name for tool in model.requests[0].tools] == [
         "render_design",
+        "review_render",
         "commit_render",
         "search_assets_library",
         "inspect_asset",
@@ -2680,6 +2699,7 @@ def test_patch_schemas_do_not_embed_the_complete_design_schema() -> None:
         vision_model=FakeVisionAgent(),
         design_spec=spec,
         renderer=FakeRenderer(),
+        auto_review_renders=True,
     )
 
     render_schema = harness._tool_definitions[0].input_schema
@@ -2704,6 +2724,7 @@ def test_patch_schemas_do_not_embed_the_complete_design_schema() -> None:
         vision_model=FakeVisionAgent(),
         design_spec=spec,
         renderer=FakeRenderer(),
+        auto_review_renders=True,
         render_review_reasoning_level=ReasoningLevel.OFF,
     )
     assert set(fixed_harness._tool_definitions[0].input_schema["properties"]) == {
@@ -3165,7 +3186,7 @@ def test_default_model_context_policy_compacts_superseded_renders_after_three_ca
 
     def retrieve_first_render(request: ModelRequest) -> ModelResponse:
         render_results = {
-            message.tool_call_id: json.loads(message.content or "null")
+            message.tool_call_id: tool_message_json(message.content)
             for message in request.messages
             if message.role == "tool" and message.tool_call_id is not None
         }
@@ -3229,6 +3250,7 @@ def test_default_model_context_policy_compacts_superseded_renders_after_three_ca
         vision_model=FakeVisionAgent(),
         design_spec=DESIGN_SPEC,
         renderer=FakeRenderer(),
+        auto_review_renders=True,
         include_rendered_artifacts_in_main_context=True,
     )
 
@@ -3278,7 +3300,7 @@ def test_default_context_keeps_unresolved_high_severity_render_and_commit_eviden
 
     def inspect_retained_context(request: ModelRequest) -> ModelResponse:
         tool_results = {
-            message.tool_call_id: json.loads(message.content or "null")
+            message.tool_call_id: tool_message_json(message.content)
             for message in request.messages
             if message.role == "tool" and message.tool_call_id is not None
         }
@@ -3306,6 +3328,7 @@ def test_default_context_keeps_unresolved_high_severity_render_and_commit_eviden
         vision_model=SequencedVisionAgent(),
         design_spec=DESIGN_SPEC,
         renderer=FakeRenderer(),
+        auto_review_renders=True,
     )
 
     result = asyncio.run(harness.run(request="Resolve severe defects.", design=CURRENT_DESIGN, can_edit=True))
@@ -3331,7 +3354,7 @@ def test_default_context_keeps_tool_errors_and_commit_authorization_evidence() -
 
     def inspect_retained_context(request: ModelRequest) -> ModelResponse:
         tool_results = {
-            message.tool_call_id: json.loads(message.content or "null")
+            message.tool_call_id: tool_message_json(message.content)
             for message in request.messages
             if message.role == "tool" and message.tool_call_id is not None
         }
@@ -3363,6 +3386,7 @@ def test_default_context_keeps_tool_errors_and_commit_authorization_evidence() -
         vision_model=FakeVisionAgent(),
         design_spec=DESIGN_SPEC,
         renderer=FakeRenderer(),
+        auto_review_renders=True,
     )
 
     result = asyncio.run(harness.run(request="Keep the authorized candidate.", design=CURRENT_DESIGN, can_edit=True))
@@ -3716,6 +3740,7 @@ def test_vision_model_retries_transient_provider_errors_and_callback_times_out()
         vision_model=FlakyVision(),
         design_spec=DESIGN_SPEC,
         renderer=FakeRenderer(),
+        auto_review_renders=True,
         limits=HarnessLimits(
             max_renders=1,
             max_provider_retries=1,
@@ -4015,6 +4040,7 @@ def test_sub_call_reasoning_level_can_be_auto_chosen_by_agent_or_user_configured
         design_spec=DESIGN_SPEC,
         renderer=FakeRenderer(),
         asset_search_providers=[library],
+        auto_review_renders=True,
     )
 
     result = asyncio.run(harness.run(request="Inspect and render.", design=CURRENT_DESIGN))
@@ -4058,6 +4084,7 @@ def test_sub_call_reasoning_level_can_be_auto_chosen_by_agent_or_user_configured
         vision_model=RecordingVision(),
         design_spec=DESIGN_SPEC,
         renderer=FakeRenderer(),
+        auto_review_renders=True,
         render_review_reasoning_level=ReasoningLevel.OFF,
     )
     fixed_result = asyncio.run(fixed_harness.run(request="Render.", design=CURRENT_DESIGN))
@@ -4082,6 +4109,7 @@ def test_sub_call_reasoning_level_can_be_auto_chosen_by_agent_or_user_configured
         vision_model=RecordingVision(),
         design_spec=DESIGN_SPEC,
         renderer=FakeRenderer(),
+        auto_review_renders=True,
     )
     asyncio.run(
         per_run_harness.run(
@@ -4256,8 +4284,9 @@ def test_renderer_without_vision_model_previews_and_selects_with_zero_vision_cal
     assert len(renderer.designs) == 1
     assert observed_callbacks == [({"background": "#abcdef", "elements": []}, 1)]
     assert [call.purpose for call in result.model_calls] == ["main", "main"]
-    # Multimodal main model still saw the rendered image directly without a vision model.
+    # Multimodal main model still saw the rendered image directly on the tool message without a vision model.
     second_step_parts = model.requests[1].messages[-1].content
+    assert model.requests[1].messages[-1].role == "tool"
     assert isinstance(second_step_parts, tuple)
     assert any(
         isinstance(part, ImageMessagePart) and part.label == "Rendered candidate: render:1"
@@ -4326,7 +4355,7 @@ def test_auto_review_renders_false_separates_render_design_from_review_render() 
     assert result.design == {"background": "#222222", "elements": []}
     # After 3 main-model calls, superseded render:1 and its review_render are both compacted.
     step3_tool_results = {
-        msg.tool_call_id: json.loads(msg.content or "null")
+        msg.tool_call_id: tool_message_json(msg.content)
         for msg in model.requests[3].messages
         if msg.role == "tool" and msg.tool_call_id is not None
     }
@@ -4376,6 +4405,7 @@ def test_render_design_review_false_opt_out_exposes_review_render_on_demand() ->
         vision_model=vision,
         design_spec=DESIGN_SPEC,
         renderer=renderer,
+        auto_review_renders=True,
     )
 
     result = asyncio.run(harness.run(request="Preview first.", design=CURRENT_DESIGN, can_edit=True))
@@ -4389,3 +4419,67 @@ def test_render_design_review_false_opt_out_exposes_review_render_on_demand() ->
     assert len(renderer.designs) == 1
     assert len(vision.reviews) == 1
     assert result.selected_render_ref == "render:1"
+
+
+def test_direct_main_agent_sight_defaults_for_inputs_and_renders() -> None:
+    def inspect_and_finish(request: ModelRequest) -> ModelResponse:
+        # Step 0 user message includes the InputArtifact by default.
+        initial_user = request.messages[1]
+        assert isinstance(initial_user.content, tuple)
+        assert any(
+            isinstance(part, ImageMessagePart) and part.label == "Input artifact: ref-1"
+            for part in initial_user.content
+        )
+        # Step 1 tool message carries the rendered image directly at configured detail.
+        tool_msg = request.messages[-1]
+        assert tool_msg.role == "tool"
+        assert isinstance(tool_msg.content, tuple)
+        image = next(part for part in tool_msg.content if isinstance(part, ImageMessagePart))
+        assert image.label == "Rendered candidate: render:1"
+        assert image.detail == "low"
+        assert image.artifact.data == b"rendered-poster"
+        return ModelResponse(content=json.dumps({"message": "Seen directly.", "patch": None}))
+
+    model = FakeMainAgent(
+        [
+            ModelResponse(tool_calls=(ToolCall(id="r1", name="render_design", arguments={"patch": []}),)),
+            inspect_and_finish,
+        ]
+    )
+    harness = Myli(
+        main_model=model,
+        design_spec=DESIGN_SPEC,
+        renderer=FakeRenderer(),
+        rendered_artifact_detail="low",
+    )
+
+    assert harness.vision_model is None
+    assert harness.auto_review_renders is False
+    assert harness.include_rendered_artifacts_in_main_context is True
+
+    result = asyncio.run(
+        harness.run(
+            request="Check against my reference.",
+            design=CURRENT_DESIGN,
+            input_artifacts=(InputArtifact(id="ref-1", artifact=RenderedArtifact(b"ref-bytes", "image/png")),),
+        )
+    )
+
+    assert result.message == "Seen directly."
+    assert [call.purpose for call in result.model_calls] == ["main", "main"]
+
+
+def test_direct_sight_configuration_validation() -> None:
+    with pytest.raises(ConfigurationError, match="auto_review_renders requires a vision_model"):
+        Myli(main_model=FakeMainAgent([]), design_spec=DESIGN_SPEC, renderer=FakeRenderer(), auto_review_renders=True)
+
+    with pytest.raises(ConfigurationError, match="require vision_model"):
+        Myli(model="openai/test", design_spec=DESIGN_SPEC, vision_base_url="https://vision.example.test")
+
+    with pytest.raises(ConfigurationError, match="rendered_artifact_detail"):
+        Myli(
+            main_model=FakeMainAgent([]),
+            design_spec=DESIGN_SPEC,
+            renderer=FakeRenderer(),
+            rendered_artifact_detail="ultra",  # type: ignore[arg-type]
+        )

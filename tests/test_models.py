@@ -617,7 +617,7 @@ def test_myli_constructor_builds_model_clients_from_generic_settings() -> None:
     assert harness.vision_model.system_prompt == "Custom vision prompt."
 
 
-def test_myli_reuses_main_model_endpoint_for_vision_by_default() -> None:
+def test_myli_does_not_auto_create_vision_model_and_reuses_endpoint_when_opted_in() -> None:
     async def render(design: dict) -> RenderedArtifact:
         del design
         return RenderedArtifact(b"png", "image/png")
@@ -628,16 +628,27 @@ def test_myli_reuses_main_model_endpoint_for_vision_by_default() -> None:
         validator=lambda value: value,
         serializer=lambda value: value,
     )
-    harness = Myli(
+    default_harness = Myli(
         model="ollama/llava",
         base_url="http://localhost:11434",
         design_spec=spec,
         renderer=FunctionRenderer(render),
     )
 
-    assert isinstance(harness.vision_model, LiteLLMVisionModel)
-    assert harness.vision_model.model == "ollama/llava"
-    assert harness.vision_model.base_url == "http://localhost:11434"
+    assert default_harness.vision_model is None
+    assert default_harness.include_rendered_artifacts_in_main_context is True
+    assert default_harness.auto_review_renders is False
+
+    with_vision = Myli(
+        model="ollama/llava",
+        vision_model="ollama/llava-critic",
+        base_url="http://localhost:11434",
+        design_spec=spec,
+        renderer=FunctionRenderer(render),
+    )
+    assert isinstance(with_vision.vision_model, LiteLLMVisionModel)
+    assert with_vision.vision_model.model == "ollama/llava-critic"
+    assert with_vision.vision_model.base_url == "http://localhost:11434"
 
 
 def test_litellm_main_translates_multimodal_tool_messages_for_chat_and_native_modes() -> None:
@@ -816,6 +827,8 @@ def test_rendered_artifact_caches_base64_encoding_across_model_steps(monkeypatch
         main_model=LiteLLMMainModel(model="openai/main", completion=main_completion),
         vision_model=LiteLLMVisionModel(model="openai/vision", completion=vision_completion),
         renderer=FunctionRenderer(render),
+        auto_review_renders=True,
+        include_rendered_artifacts_in_main_context=False,
     )
 
     result = asyncio.run(harness.run(request="Inspect.", design={}, input_artifacts=[input_image]))

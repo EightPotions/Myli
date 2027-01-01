@@ -59,8 +59,13 @@ class SchemaMixin:
                 )
             else:
                 render_description = (
-                    "Render a validated current or proposed design without running visual "
-                    "review. Patch is relative to the current design unless base_render_ref "
+                    "Render a validated current or proposed design"
+                    + (
+                        " and return the rendered image(s) directly in the tool result."
+                        if self.include_rendered_artifacts_in_main_context
+                        else " without running visual review."
+                    )
+                    + " Patch is relative to the current design unless base_render_ref "
                     "selects a previously rendered candidate. When supported by the renderer, "
                     "page_numbers selects one or more 1-based pages to render. A successful "
                     "call returns a render_ref that you can review with review_render (when "

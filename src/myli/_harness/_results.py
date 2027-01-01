@@ -16,6 +16,7 @@ from ..contracts import (
     FailureMode,
     InputArtifact,
     Message,
+    MessageContent,
     RenderedArtifact,
     TDesign,
     ToolCall,
@@ -560,6 +561,7 @@ class ResultMixin:
         result: Any,
         *,
         retain_context_evidence: bool = False,
+        model_content: MessageContent = None,
     ) -> _CallExecution:
         serialized, size = _serialize_tool_result(result)
         evidence_ref = None
@@ -582,6 +584,7 @@ class ResultMixin:
                 evidence_ref=evidence_ref,
             ),
             failure_mode=failure_mode,
+            model_content=model_content,
         )
 
     def _call_error(

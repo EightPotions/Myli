@@ -479,6 +479,7 @@ def test_responses_adapters_translate_provider_errors_and_capture_vision_usage()
             max_tokens=200,
         ),
         renderer=FunctionRenderer(render),
+        auto_review_renders=True,
     )
 
     result = asyncio.run(harness.run(request="Inspect.", design={}))
@@ -658,6 +659,7 @@ def test_tool_context_review_images_traces_comparison_and_enforces_token_budget(
         vision_model=vision,
         renderer=FunctionRenderer(render),
         tools=[CompareTool()],
+        auto_review_renders=True,
     )
     result = asyncio.run(harness.run(request="Compare.", design={}, input_artifacts=[ref_artifact]))
 
@@ -672,6 +674,7 @@ def test_tool_context_review_images_traces_comparison_and_enforces_token_budget(
         vision_model=vision,
         renderer=FunctionRenderer(render),
         tools=[CompareTool()],
+        auto_review_renders=True,
         limits=HarnessLimits(max_total_provider_tokens=150),
     )
     with pytest.raises(RunLimitExceeded, match="token budget"):

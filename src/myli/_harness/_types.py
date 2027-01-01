@@ -16,6 +16,7 @@ from ..contracts import (
     Asset,
     FailureMode,
     InputArtifact,
+    MessageContent,
     ModelCallPurpose,
     ModelCallTrace,
     ReasoningLevel,
@@ -246,7 +247,7 @@ class _ToolConfig:
 class _CallExecution:
     outcome: ToolOutcome
     failure_mode: FailureMode
-    model_content: str | None = field(default=None, compare=False)
+    model_content: MessageContent = field(default=None, compare=False)
     cause: Exception | None = field(default=None, compare=False)
 
 

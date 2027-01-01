@@ -152,7 +152,7 @@ class LiteLLMMainModel:
         options: Mapping[str, Any] | None = None,
         cache_control_injection_points: Sequence[Mapping[str, Any]] | None = None,
         output_mode: OutputMode = "structured",
-        strict_schema: bool = True,
+        strict_schema: bool = False,
         native_multimodal_tool_results: bool = False,
         reasoning_effort_map: Mapping[ReasoningLevel | str, str | None] | None = None,
         completion: CompletionFunction | None = None,
@@ -238,7 +238,7 @@ class LiteLLMVisionModel:
         options: Mapping[str, Any] | None = None,
         cache_control_injection_points: Sequence[Mapping[str, Any]] | None = None,
         system_prompt: str = DEFAULT_VISION_SYSTEM_PROMPT,
-        strict_schema: bool = True,
+        strict_schema: bool = False,
         reasoning_effort_map: Mapping[ReasoningLevel | str, str | None] | None = None,
         completion: CompletionFunction | None = None,
     ) -> None:

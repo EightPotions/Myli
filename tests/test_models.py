@@ -9,6 +9,7 @@ import json
 import pytest
 
 from myli import (
+    ConfigurationError,
     DesignSpec,
     FunctionRenderer,
     ImageMessagePart,
@@ -124,7 +125,7 @@ def test_main_client_maps_messages_tools_schema_and_tool_response() -> None:
     }
     assert call["tools"][0]["function"]["name"] == "render_design"
     assert call["response_format"]["type"] == "json_schema"
-    assert call["response_format"]["json_schema"]["strict"] is True
+    assert call["response_format"]["json_schema"]["strict"] is False
     assert call["response_format"]["json_schema"]["schema"] == (model_request().output_schema)
     assert response.tool_calls == (
         ToolCall(
@@ -528,7 +529,7 @@ def test_vision_client_sends_multiple_labeled_images_and_validates_schema() -> N
     assert call["response_format"]["json_schema"] == {
         "name": "design_comparison",
         "schema": schema,
-        "strict": True,
+        "strict": False,
     }
     assert review == {
         "summary": "The title is too low.",
@@ -720,9 +721,13 @@ def test_litellm_main_omits_empty_tools_and_supports_strict_schema_flag() -> Non
         calls.append(kwargs)
         return {"choices": [{"message": {"content": '{"message":"Done.","patch":null}'}}]}
 
-    client = LiteLLMMainModel(
+    default_client = LiteLLMMainModel(
         model="openai/test",
-        strict_schema=False,
+        completion=completion,
+    )
+    strict_client = LiteLLMMainModel(
+        model="openai/test",
+        strict_schema=True,
         completion=completion,
     )
     request = ModelRequest(
@@ -730,10 +735,12 @@ def test_litellm_main_omits_empty_tools_and_supports_strict_schema_flag() -> Non
         tools=(),
         output_schema={"type": "object", "properties": {"value": {}}},
     )
-    asyncio.run(client.complete(request))
+    asyncio.run(default_client.complete(request))
+    asyncio.run(strict_client.complete(request))
 
     assert "tools" not in calls[0]
     assert calls[0]["response_format"]["json_schema"]["strict"] is False
+    assert calls[1]["response_format"]["json_schema"]["strict"] is True
 
 
 def test_litellm_vision_supports_strict_schema_flag() -> None:
@@ -743,23 +750,63 @@ def test_litellm_vision_supports_strict_schema_flag() -> None:
         calls.append(kwargs)
         return {"choices": [{"message": {"content": '{"summary":"Looks good."}'}}]}
 
-    vision = LiteLLMVisionModel(
+    default_vision = LiteLLMVisionModel(
         model="openai/vision-test",
-        strict_schema=False,
         completion=completion,
     )
-    review = asyncio.run(
-        vision.review(
-            VisualReviewRequest(
-                images=(VisualReviewImage(RenderedArtifact(b"png", "image/png")),),
-                prompt="Review.",
-                response_schema={"type": "object", "properties": {"summary": {"type": "string"}}},
-            )
-        )
+    strict_vision = LiteLLMVisionModel(
+        model="openai/vision-test",
+        strict_schema=True,
+        completion=completion,
     )
+    request = VisualReviewRequest(
+        images=(VisualReviewImage(RenderedArtifact(b"png", "image/png")),),
+        prompt="Review.",
+        response_schema={"type": "object", "properties": {"summary": {"type": "string"}}},
+    )
+    review_default = asyncio.run(default_vision.review(request))
+    review_strict = asyncio.run(strict_vision.review(request))
 
     assert calls[0]["response_format"]["json_schema"]["strict"] is False
-    assert review == {"summary": "Looks good."}
+    assert calls[1]["response_format"]["json_schema"]["strict"] is True
+    assert review_default == {"summary": "Looks good."}
+    assert review_strict == {"summary": "Looks good."}
+
+
+def test_myli_defaults_strict_schema_false_and_forwards_opt_in() -> None:
+    spec = DesignSpec[dict](
+        name="poster",
+        schema={"type": "object"},
+        validator=lambda value: value,
+        serializer=lambda value: value,
+    )
+    default_harness = Myli(
+        model="openai/main",
+        vision_model="openai/vision",
+        design_spec=spec,
+    )
+    assert isinstance(default_harness.main_model, LiteLLMMainModel)
+    assert isinstance(default_harness.vision_model, LiteLLMVisionModel)
+    assert default_harness.main_model.strict_schema is False
+    assert default_harness.vision_model.strict_schema is False
+
+    strict_harness = Myli(
+        model="openai/main",
+        vision_model="openai/vision",
+        strict_schema=True,
+        design_spec=spec,
+    )
+    assert isinstance(strict_harness.main_model, LiteLLMMainModel)
+    assert isinstance(strict_harness.vision_model, LiteLLMVisionModel)
+    assert strict_harness.main_model.strict_schema is True
+    assert strict_harness.vision_model.strict_schema is True
+
+    with pytest.raises(ConfigurationError, match="strict_schema must be boolean"):
+        Myli(
+            model="openai/main",
+            design_spec=spec,
+            strict_schema="yes",  # type: ignore[arg-type]
+        )
 
 
 def test_rendered_artifact_caches_base64_encoding_across_model_steps(monkeypatch: pytest.MonkeyPatch) -> None:

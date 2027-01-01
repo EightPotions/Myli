@@ -115,6 +115,7 @@ class Myli(
         model_options: Mapping[str, Any] | None = None,
         vision_options: Mapping[str, Any] | None = None,
         output_mode: Literal["structured", "json", "text"] = "structured",
+        strict_schema: bool = False,
         asset_search_providers: Sequence[AssetSearchProvider] = (),
         tools: Sequence[AgentTool] = (),
         candidate_policies: Sequence[CandidatePolicy[TDesign] | CandidateValidator[TDesign]] = (),
@@ -144,6 +145,8 @@ class Myli(
         trace_redactor: TraceRedactor | None = None,
         limits: HarnessLimits | None = None,
     ) -> None:
+        if not isinstance(strict_schema, bool):
+            raise ConfigurationError("strict_schema must be boolean.")
         if main_model is not None and model is not None:
             raise ConfigurationError("Provide main_model or model, not both.")
         if main_model is None:
@@ -155,6 +158,7 @@ class Myli(
                 api_key=api_key,
                 options=model_options,
                 output_mode=output_mode,
+                strict_schema=strict_schema,
             )
         else:
             if any(value is not None for value in (base_url, api_key, model_options)):
@@ -169,6 +173,7 @@ class Myli(
                 api_key=vision_api_key if vision_api_key is not None else api_key,
                 options=vision_options,
                 system_prompt=vision_prompt,
+                strict_schema=strict_schema,
             )
         elif vision_model is not None:
             if any(value is not None for value in (vision_base_url, vision_api_key, vision_options)):

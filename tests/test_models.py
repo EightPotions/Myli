@@ -1028,3 +1028,147 @@ def test_myli_omits_reasoning_effort_by_default_and_forwards_effort_maps() -> No
             vision_reasoning_effort_map={ReasoningLevel.FAST: "low"},
             design_spec=spec,
         )
+
+
+def test_litellm_main_replays_thinking_blocks_thought_signatures_and_isolates_runs() -> None:
+    calls: list[dict] = []
+    step = 0
+
+    async def completion(**kwargs):
+        nonlocal step
+        calls.append(kwargs)
+        step += 1
+        if step == 1:
+            return {
+                "choices": [
+                    {
+                        "message": {
+                            "content": None,
+                            "thinking_blocks": [
+                                {"type": "thinking", "thinking": "Plan contrast fix.", "signature": "sig-1"}
+                            ],
+                            "provider_specific_fields": {"thought_signature": "msg-sig-1"},
+                            "tool_calls": [
+                                {
+                                    "id": "call_1",
+                                    "type": "function",
+                                    "provider_specific_fields": {"thought_signature": "call-sig-1"},
+                                    "function": {
+                                        "name": "render_design",
+                                        "arguments": '{"patch":[]}',
+                                        "provider_specific_fields": {"thought_signature": "fn-sig-1"},
+                                    },
+                                }
+                            ],
+                        }
+                    }
+                ]
+            }
+        return {"choices": [{"message": {"content": '{"message":"Done.","patch":null}'}}]}
+
+    client = LiteLLMMainModel(model="anthropic/claude-sonnet", completion=completion)
+    tool = ToolDefinition("render_design", "Render.", {"type": "object"})
+    run_a_user = Message(role="user", content="Run A prompt")
+    first = asyncio.run(client.complete(ModelRequest((run_a_user,), (tool,), {"type": "object"})))
+
+    assert first.reasoning_content == "Plan contrast fix."
+    assert first.tool_calls[0].id == "call_1"
+
+    # Follow-up in Run A replays thinking_blocks and provider_specific_fields.
+    asyncio.run(
+        client.complete(
+            ModelRequest(
+                (
+                    run_a_user,
+                    Message(role="assistant", tool_calls=first.tool_calls),
+                    Message(role="tool", tool_call_id="call_1", content='{"ok":true}'),
+                ),
+                (tool,),
+                {"type": "object"},
+            )
+        )
+    )
+    replayed_assistant = calls[1]["messages"][1]
+    assert replayed_assistant["thinking_blocks"] == [
+        {"type": "thinking", "thinking": "Plan contrast fix.", "signature": "sig-1"}
+    ]
+    assert replayed_assistant["provider_specific_fields"] == {"thought_signature": "msg-sig-1"}
+    assert replayed_assistant["tool_calls"][0]["provider_specific_fields"] == {"thought_signature": "call-sig-1"}
+    assert replayed_assistant["tool_calls"][0]["function"]["provider_specific_fields"] == {
+        "thought_signature": "fn-sig-1"
+    }
+
+    # Different run using the same call_id must NOT receive Run A's provider reasoning state.
+    run_b_user = Message(role="user", content="Run B prompt")
+    asyncio.run(
+        client.complete(
+            ModelRequest(
+                (
+                    run_b_user,
+                    Message(role="assistant", tool_calls=first.tool_calls),
+                    Message(role="tool", tool_call_id="call_1", content='{"ok":true}'),
+                ),
+                (tool,),
+                {"type": "object"},
+            )
+        )
+    )
+    isolated_assistant = calls[2]["messages"][1]
+    assert "thinking_blocks" not in isolated_assistant
+    assert "provider_specific_fields" not in isolated_assistant
+    assert "provider_specific_fields" not in isolated_assistant["tool_calls"][0]
+
+
+def test_litellm_main_replays_reasoning_content_and_bounds_provider_state_cache() -> None:
+    calls: list[dict] = []
+    counter = 0
+
+    async def completion(**kwargs):
+        nonlocal counter
+        calls.append(kwargs)
+        counter += 1
+        return {
+            "choices": [
+                {
+                    "message": {
+                        "content": None,
+                        "reasoning_content": f"reason-{counter}",
+                        "tool_calls": [
+                            {
+                                "id": f"c_{counter}",
+                                "type": "function",
+                                "function": {"name": "ping", "arguments": "{}"},
+                            }
+                        ],
+                    }
+                }
+            ]
+        }
+
+    client = LiteLLMMainModel(
+        model="deepseek/deepseek-reasoner",
+        max_cached_provider_state=2,
+        completion=completion,
+    )
+    user = Message(role="user", content="Check.")
+    tool = ToolDefinition("ping", "Ping.", {"type": "object"})
+    responses = [asyncio.run(client.complete(ModelRequest((user,), (tool,), {"type": "object"}))) for _ in range(3)]
+    assert [call_id for _fp, call_id in client._assistant_provider_state] == ["c_2", "c_3"]
+
+    asyncio.run(
+        client.complete(
+            ModelRequest(
+                (
+                    user,
+                    Message(role="assistant", tool_calls=responses[1].tool_calls),
+                    Message(role="tool", tool_call_id="c_2", content='{"ok":true}'),
+                ),
+                (tool,),
+                {"type": "object"},
+            )
+        )
+    )
+    assert calls[-1]["messages"][1]["reasoning_content"] == "reason-2"
+
+    with pytest.raises(ConfigurationError, match="max_cached_provider_state"):
+        LiteLLMMainModel(model="openai/test", max_cached_provider_state=0, completion=completion)

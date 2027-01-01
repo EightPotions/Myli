@@ -2,6 +2,9 @@
 
 from __future__ import annotations
 
+import copy
+import hashlib
+from collections import OrderedDict
 from collections.abc import Awaitable, Callable, Iterator, Mapping, Sequence
 from contextlib import contextmanager
 from contextvars import ContextVar
@@ -155,6 +158,7 @@ class LiteLLMMainModel:
         strict_schema: bool = False,
         native_multimodal_tool_results: bool = False,
         reasoning_effort_map: Mapping[ReasoningLevel | str, str | None] | None = None,
+        max_cached_provider_state: int = 1_024,
         completion: CompletionFunction | None = None,
     ) -> None:
         if output_mode not in {"structured", "json", "text"}:
@@ -163,6 +167,12 @@ class LiteLLMMainModel:
             raise ConfigurationError("strict_schema must be boolean.")
         if not isinstance(native_multimodal_tool_results, bool):
             raise ConfigurationError("native_multimodal_tool_results must be boolean.")
+        if (
+            isinstance(max_cached_provider_state, bool)
+            or not isinstance(max_cached_provider_state, int)
+            or max_cached_provider_state < 1
+        ):
+            raise ConfigurationError("max_cached_provider_state must be a positive integer.")
         self._client = _CompletionClient(
             model=model,
             base_url=base_url,
@@ -175,6 +185,9 @@ class LiteLLMMainModel:
         self.strict_schema = strict_schema
         self.native_multimodal_tool_results = native_multimodal_tool_results
         self.reasoning_effort_map = _validated_reasoning_effort_map(reasoning_effort_map)
+        self.max_cached_provider_state = max_cached_provider_state
+        self._assistant_provider_state: OrderedDict[tuple[str, str], dict[str, Any]] = OrderedDict()
+        self._tool_call_provider_state: OrderedDict[tuple[str, str], dict[str, Any]] = OrderedDict()
         self.options = _validated_options(
             options,
             reserved=_RESERVED_MAIN_KWARGS,
@@ -186,14 +199,80 @@ class LiteLLMMainModel:
             parameter="model_options",
         )
 
+    def _get_assistant_provider_state(self, run_fingerprint: str, call_id: str) -> dict[str, Any] | None:
+        key = (run_fingerprint, call_id)
+        state = self._assistant_provider_state.get(key)
+        if state is not None:
+            self._assistant_provider_state.move_to_end(key)
+            return copy.deepcopy(state)
+        return None
+
+    def _get_tool_call_provider_state(self, run_fingerprint: str, call_id: str) -> dict[str, Any] | None:
+        key = (run_fingerprint, call_id)
+        state = self._tool_call_provider_state.get(key)
+        if state is not None:
+            self._tool_call_provider_state.move_to_end(key)
+            return copy.deepcopy(state)
+        return None
+
+    def _remember_provider_state(
+        self,
+        run_fingerprint: str,
+        response: Any,
+        normalized: ModelResponse,
+    ) -> None:
+        if not normalized.tool_calls:
+            return
+        message = _response_message(response)
+        assistant_state: dict[str, Any] = {}
+        thinking_blocks = _plain_provider_value(_value(message, "thinking_blocks"))
+        if isinstance(thinking_blocks, list) and thinking_blocks:
+            assistant_state["thinking_blocks"] = thinking_blocks
+        else:
+            reasoning_content = _value(message, "reasoning_content")
+            if isinstance(reasoning_content, str) and reasoning_content:
+                assistant_state["reasoning_content"] = reasoning_content
+        msg_provider_fields = _plain_mapping(_value(message, "provider_specific_fields"))
+        if msg_provider_fields:
+            assistant_state["provider_specific_fields"] = msg_provider_fields
+        if assistant_state:
+            for call in normalized.tool_calls:
+                key = (run_fingerprint, call.id)
+                self._assistant_provider_state[key] = copy.deepcopy(assistant_state)
+                self._assistant_provider_state.move_to_end(key)
+                while len(self._assistant_provider_state) > self.max_cached_provider_state:
+                    self._assistant_provider_state.popitem(last=False)
+
+        for raw_call in _value(message, "tool_calls", ()) or ():
+            call_id = _value(raw_call, "id")
+            if not isinstance(call_id, str) or not call_id:
+                continue
+            call_state: dict[str, Any] = {}
+            call_provider_fields = _plain_mapping(_value(raw_call, "provider_specific_fields"))
+            if call_provider_fields:
+                call_state["provider_specific_fields"] = call_provider_fields
+            function = _value(raw_call, "function")
+            fn_provider_fields = _plain_mapping(_value(function, "provider_specific_fields"))
+            if fn_provider_fields:
+                call_state["function_provider_specific_fields"] = fn_provider_fields
+            if call_state:
+                key = (run_fingerprint, call_id)
+                self._tool_call_provider_state[key] = call_state
+                self._tool_call_provider_state.move_to_end(key)
+                while len(self._tool_call_provider_state) > self.max_cached_provider_state:
+                    self._tool_call_provider_state.popitem(last=False)
+
     async def complete(self, request: ModelRequest) -> ModelResponse:
         """Translate a Myli request to the backend and normalize its response."""
 
+        run_fingerprint = _request_run_fingerprint(request.messages)
         call_kwargs: dict[str, Any] = {
             **self.options,
             "messages": _messages_to_backend(
                 request.messages,
                 native_multimodal_tool_results=self.native_multimodal_tool_results,
+                assistant_state_lookup=lambda call_id: self._get_assistant_provider_state(run_fingerprint, call_id),
+                tool_call_state_lookup=lambda call_id: self._get_tool_call_provider_state(run_fingerprint, call_id),
             ),
             "stream": False,
         }
@@ -219,7 +298,9 @@ class LiteLLMMainModel:
 
         response = await self._client.complete(**call_kwargs)
         try:
-            return _response_from_backend(response)
+            normalized = _response_from_backend(response)
+            self._remember_provider_state(run_fingerprint, response, normalized)
+            return normalized
         except ModelProtocolError:
             raise
         except Exception as exc:
@@ -463,10 +544,35 @@ def _optional_text(value: str | None, *, name: str) -> str | None:
     return _required_text(value, name=name)
 
 
+def _request_run_fingerprint(messages: Sequence[Message]) -> str:
+    """Stable digest scoping cached provider state to one conversation."""
+
+    hasher = hashlib.sha256()
+    anchor = next((msg for msg in messages if msg.role == "user"), messages[0] if messages else None)
+    if anchor is None:
+        return ""
+    hasher.update(anchor.role.encode("utf-8"))
+    if isinstance(anchor.content, str):
+        hasher.update(anchor.content.encode("utf-8"))
+    elif isinstance(anchor.content, tuple):
+        for part in anchor.content:
+            if isinstance(part, TextMessagePart):
+                hasher.update(b"T:")
+                hasher.update(part.text.encode("utf-8"))
+            elif isinstance(part, ImageMessagePart):
+                hasher.update(b"I:")
+                hasher.update(part.label.encode("utf-8"))
+                hasher.update(part.artifact.media_type.encode("utf-8"))
+                hasher.update(part.artifact.data)
+    return hasher.hexdigest()
+
+
 def _messages_to_backend(
     messages: Sequence[Message],
     *,
     native_multimodal_tool_results: bool = False,
+    assistant_state_lookup: Callable[[str], dict[str, Any] | None] | None = None,
+    tool_call_state_lookup: Callable[[str], dict[str, Any] | None] | None = None,
 ) -> list[dict[str, Any]]:
     converted: list[dict[str, Any]] = []
     deferred_tool_images: list[ImageMessagePart] = []
@@ -513,13 +619,24 @@ def _messages_to_backend(
             continue
 
         flush_tool_images()
-        converted.append(_message_to_backend(message))
+        converted.append(
+            _message_to_backend(
+                message,
+                assistant_state_lookup=assistant_state_lookup,
+                tool_call_state_lookup=tool_call_state_lookup,
+            )
+        )
 
     flush_tool_images()
     return converted
 
 
-def _message_to_backend(message: Message) -> dict[str, Any]:
+def _message_to_backend(
+    message: Message,
+    *,
+    assistant_state_lookup: Callable[[str], dict[str, Any] | None] | None = None,
+    tool_call_state_lookup: Callable[[str], dict[str, Any] | None] | None = None,
+) -> dict[str, Any]:
     converted: dict[str, Any] = {"role": message.role}
     if message.role == "tool":
         converted["content"] = _stable_tool_content(message.content or "")
@@ -528,17 +645,30 @@ def _message_to_backend(message: Message) -> dict[str, Any]:
 
     converted["content"] = _message_content_to_backend(message.content)
     if message.tool_calls:
-        converted["tool_calls"] = [
-            {
+        if message.role == "assistant" and assistant_state_lookup is not None:
+            assistant_state = assistant_state_lookup(message.tool_calls[0].id)
+            if assistant_state:
+                converted.update(assistant_state)
+        serialized_calls: list[dict[str, Any]] = []
+        for call in message.tool_calls:
+            function_payload: dict[str, Any] = {
+                "name": call.name,
+                "arguments": canonical_json_dumps(call.arguments),
+            }
+            call_payload: dict[str, Any] = {
                 "id": call.id,
                 "type": "function",
-                "function": {
-                    "name": call.name,
-                    "arguments": canonical_json_dumps(call.arguments),
-                },
+                "function": function_payload,
             }
-            for call in message.tool_calls
-        ]
+            if tool_call_state_lookup is not None:
+                call_state = tool_call_state_lookup(call.id)
+                if call_state:
+                    if "provider_specific_fields" in call_state:
+                        call_payload["provider_specific_fields"] = call_state["provider_specific_fields"]
+                    if "function_provider_specific_fields" in call_state:
+                        function_payload["provider_specific_fields"] = call_state["function_provider_specific_fields"]
+            serialized_calls.append(call_payload)
+        converted["tool_calls"] = serialized_calls
     return converted
 
 
@@ -786,7 +916,10 @@ def _content_text(content: Any) -> str:
         return content
     if isinstance(content, Mapping):
         text = _value(content, "text")
-        return text if isinstance(text, str) else ""
+        if isinstance(text, str):
+            return text
+        thinking = _value(content, "thinking")
+        return thinking if isinstance(thinking, str) else ""
     if not isinstance(content, Sequence) or isinstance(content, (str, bytes)):
         return ""
     parts: list[str] = []
@@ -797,7 +930,28 @@ def _content_text(content: Any) -> str:
         text = _value(part, "text")
         if isinstance(text, str):
             parts.append(text)
+            continue
+        thinking = _value(part, "thinking")
+        if isinstance(thinking, str):
+            parts.append(thinking)
     return "".join(parts)
+
+
+def _plain_provider_value(value: Any) -> Any:
+    if value is None or isinstance(value, (str, bool, int, float)):
+        return value
+    model_dump = getattr(value, "model_dump", None)
+    if callable(model_dump):
+        try:
+            dumped = model_dump(mode="json")
+        except TypeError:
+            dumped = model_dump()
+        return copy.deepcopy(dumped)
+    if isinstance(value, Mapping):
+        return {key: _plain_provider_value(item) for key, item in value.items()}
+    if isinstance(value, Sequence) and not isinstance(value, (str, bytes, bytearray)):
+        return [_plain_provider_value(item) for item in value]
+    return None
 
 
 def _plain_mapping(value: Any) -> dict[str, Any] | None:
